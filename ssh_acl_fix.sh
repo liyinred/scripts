@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# Author: wenhao
+# SSH IPv4 访问控制检查与修复脚本。
+#
+# 功能：
+# 1. 校验 IPv4 白名单，修复缺失、额外和重复的 SSH 允许规则。
+# 2. 补充 SSH 默认拒绝规则，保留注释和非托管内容。
+# 3. 检查当前 SSH 来源，备份并验证配置，写入失败时尝试恢复。
+#
 set -euo pipefail
 
 ALLOW=/etc/hosts.allow

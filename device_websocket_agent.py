@@ -5,12 +5,14 @@
 CentOS7 主机 WebSocket 连接脚本（Python 2.7 兼容）。
 
 功能：
-1. 在 CentOS7 主机端生成稳定 device_id。
-2. 连接后端 WebSocket 接口并等待指令。
-3. 收到 collect_system_info 指令后采集主机系统信息并返回。
-4. 收到 collect_acceptance_info 指令后采集设备验收单信息并返回。
-5. 收到限速指令后安装或移除设备上行限速 cron。
-6. 收到带宽压测指令后执行 iperf3，并解析 receiver 速率与 sender 重传率。
+1. 基于 machine-id 和 salt 生成稳定的 v2 device_id。
+2. 建立后端 WebSocket 长连接，支持 Ping/Pong 和断线自动重连。
+3. 按指令采集系统镜像、内存、磁盘容量与健康度、CPU、MAC 和公网 IPv4。
+4. 按指令采集设备验收所需的网卡、内外网 IP 和 SSH 端口信息。
+5. 按 HH:MM 起止时间和指定速率安装上行限速 cron，或移除 cron 并解除限速。
+6. 按指令执行 iperf3 带宽压测，解析 receiver 速率并估算 sender 重传率。
+7. 通过 pty 提供远程交互终端，支持输入、输出、窗口调整和会话关闭。
+8. 使用后台 worker 串行执行普通命令并回传结果，避免阻塞 WebSocket 通信。
 """
 
 from __future__ import print_function
@@ -169,18 +171,20 @@ def run_command(command, allow_nonzero=False, error_label=None, env=None):
 def validate_upload_limit_config(start, end, rate):
     """校验后端下发的设备限速配置。
 
-    功能：确保开始小时、结束小时和速率均为安全的整数参数，并校验业务范围。
-    参数：start 为开始小时；end 为结束小时；rate 为限速速率，单位为 mbit。
-    返回值：tuple，依次包含校验后的 start、end 和 rate 整数。
+    功能：校验 HH:MM 时间和正整数速率，兼容旧版后端下发的整数小时。
+    参数：start 为开始时间；end 为结束时间；rate 为限速速率，单位为 mbit。
+    返回值：tuple，依次包含 HH:MM 格式的 start、end 和整数 rate。
     """
-    values = (start, end, rate)
-    if any(
-        isinstance(value, bool) or not isinstance(value, INTEGER_TYPES)
-        for value in values
-    ):
-        raise ValueError("限速配置必须为整数")
-    if not 0 <= start <= 23 or not 0 <= end <= 23:
-        raise ValueError("限速开始时间和结束时间必须为 0-23")
+    times = []
+    for value in (start, end):
+        if not isinstance(value, bool) and isinstance(value, INTEGER_TYPES) and 0 <= value <= 23:
+            value = "%02d:00" % value
+        if not isinstance(value, TEXT_TYPE) or not re.match(r"^([01][0-9]|2[0-3]):[0-5][0-9]\Z", value):
+            raise ValueError("限速开始时间和结束时间必须为 HH:MM 格式")
+        times.append(value)
+    start, end = times
+    if isinstance(rate, bool) or not isinstance(rate, INTEGER_TYPES):
+        raise ValueError("限速速率必须为整数")
     if start == end:
         raise ValueError("限速开始时间和结束时间不能相同")
     if rate <= 0:
@@ -188,13 +192,13 @@ def validate_upload_limit_config(start, end, rate):
     return start, end, rate
 
 
-def execute_upload_limit_command(enabled, start=20, end=22, rate=50):
+def execute_upload_limit_command(enabled, start="20:00", end="22:00", rate=50):
     """执行设备上行限速状态切换命令。
 
     功能：通过固定的 bash pipeline 安装或移除 device_upload_limit cron，并校验退出码；
         安装时将已校验配置填充到命令模板。
-    参数：enabled 为 True 时安装限速 cron，为 False 时移除限速 cron；start 为开始小时；
-        end 为结束小时；rate 为限速速率，单位为 mbit。
+    参数：enabled 为 True 时安装限速 cron，为 False 时移除限速 cron；start 为 HH:MM 开始时间；
+        end 为 HH:MM 结束时间；rate 为限速速率，单位为 mbit。
     返回值：dict，命令成功时返回空数据对象供 WebSocket 响应使用。
     """
     if enabled:
@@ -346,11 +350,11 @@ def generate_device_id(machine_id):
 
     功能：使用 SHA256(salt + machine_id) 生成稳定的设备标识。
     参数：machine_id 为当前主机的 machine-id。
-    返回值：str，URL-safe Base64 编码且去除 padding 的 v2 device_id。
+    返回值：str，摘要前 12 字节经 URL-safe Base64 编码得到的 16 字符 v2 device_id。
     """
     digest_source = DEVICE_ID_SALT + machine_id
     digest = hashlib.sha256(digest_source.encode("utf-8")).digest()
-    device_id = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    device_id = base64.urlsafe_b64encode(digest[:12]).decode("ascii")
     return normalize_device_id(device_id)
 
 

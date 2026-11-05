@@ -2,13 +2,11 @@
 # -*- coding: utf-8 -*-
 # Author: wenhao
 """
-网卡流量统计程序（Python 2.7 / CentOS 7 兼容）。
-解析 /proc/net/dev，返回各网卡的收发字节数。
-
+网卡流量采集上报程序（Python 2.7 / CentOS 7 兼容）。
 功能：
-1. 每整五分钟统计各网卡窗口平均上下行速率。
-2. 将统计结果写入本地 SQLite 数据库。
-3. 上报小合云系统流量接口（可选）。
+1. 每五分钟统计各网卡的平均上下行速率（bit/s），按接口写入当月 SQLite 数据库。
+2. 可选上报小合云：普通模式按 MAC 汇总，算力服务器模式按 IP 上报指定接口。
+3. 普通日志记录上报结果，异常日志保存失败明细，供下次上报前补报。
 """
 
 import sqlite3
@@ -77,7 +75,7 @@ COMPUTE_SERVER_TRAFFIC_IFACE = 'eth0'
 API_ERROR_LOG_SUFFIX = '_error.log'  # API 异常日志文件后缀
 API_LOG_SUFFIX = '.log'              # API 普通日志文件后缀
 
-TABLE_NAME = 'net_speed'
+TABLE_NAME = 'net_speed'  # 每个自然月的 SQLite 表名
 try:
     LONG_TYPE = long
 except NameError:
@@ -94,7 +92,7 @@ EXPECTED_COLUMNS = [
 MAX_NET_COUNTER_VALUE = (1 << 64) - 1  # Linux 网络累计计数器的 unsigned 64-bit 上限
 MAX_TRAFFIC_SPEED_BPS = 10000 * 1000 * 1000 * 1000  # 入库和上报速率上限：10000 Gbps
 
-INITIALIZED_DB_PATHS = set()
+INITIALIZED_DB_PATHS = set()  # 记录当前进程已初始化的数据库路径，避免重复初始化
 
 
 def get_beijing_time_tuple(timestamp):

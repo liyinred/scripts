@@ -1,11 +1,11 @@
 #!/bin/bash
+# Author: wenhao
 # JumpServer Docker 容器巡检脚本
-# 检查镜像名称包含 lego-server 的所有容器
 #
-# 退出码：
-# 0 - 所有匹配容器正常（输出简短结果）
-# 1 - 容器不存在或状态异常
-# 2 - Docker 命令不存在或执行失败
+# 功能：
+# 1. 巡检镜像名包含 lego-server 的容器，识别运行及健康状态异常。
+# 2. 正常时输出简短结果，异常时输出容器明细。
+# 3. 兼容 JumpServer Jinja2 模板解析。
 
 set -u
 

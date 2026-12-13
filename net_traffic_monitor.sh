@@ -3,12 +3,15 @@
 # Example:
 # command -v curl >/dev/null 2>&1 || sudo yum install -y --nogpgcheck curl && curl -fSL "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh" | sudo bash -s -- true http://<ip>:8000/api/traffic/upload
 # command -v curl >/dev/null 2>&1 || sudo yum install -y --nogpgcheck curl && curl -fSL "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh" | sudo bash -s -- true http://<ip>:8000/api/traffic/compute-server-upload [ip]
+# 重报模式
+# curl -fsSL "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh" | sudo bash -s -- true "http://<ip>:8000/api/traffic/upload" 1797130800 1797154200
 
 set -e
 
 # ---------- 参数校验 ----------
-if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+if [ $# -lt 2 ] || [ $# -gt 4 ]; then
     echo "Usage: $0 <traffic_api_post> <traffic_upload_url> [ip]"
+    echo "Replay: $0 true <traffic_upload_url> <start_unix_seconds> <end_unix_seconds>"
     echo "Example: $0 true http://<ip>:8000/api/traffic/upload"
     echo "Example: $0 true http://<ip>:8000/api/traffic/compute-server-upload [ip]"
     exit 1
@@ -16,7 +19,6 @@ fi
 
 TRAFFIC_API_POST="$1"
 TRAFFIC_UPLOAD_URL="$2"
-COMPUTE_SERVER_IP="${3:-}"
 
 NORMALIZED_UPLOAD_URL="${TRAFFIC_UPLOAD_URL%%\?*}"
 NORMALIZED_UPLOAD_URL="${NORMALIZED_UPLOAD_URL%/}"
@@ -25,6 +27,27 @@ if [[ "${NORMALIZED_UPLOAD_URL}" == */compute-server-upload ]]; then
     IS_COMPUTE_SERVER_UPLOAD=true
 fi
 
+# 普通模式单次重报，沿用服务的数据目录，不改动正在运行的采集服务。
+if [ "$#" -eq 4 ]; then
+    if [ "${IS_COMPUTE_SERVER_UPLOAD}" = true ]; then
+        echo "Error: replay is only available for normal uploads." >&2
+        exit 1
+    fi
+    if [ -f "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/net_traffic_monitor.py" ]; then
+        replay_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/net_traffic_monitor.py"
+    else
+        # curl 管道启动时临时下载，退出后清理。
+        replay_script="$(mktemp)"
+        trap 'rm -f -- "$replay_script"' EXIT
+        curl -fsSL -o "$replay_script" https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.py
+    fi
+    cd /python_scripts
+    python_bin="$(command -v python || command -v python3)"
+    "$python_bin" "$replay_script" --traffic_api_post "$1" --traffic_upload_url "$2" --replay "$3" "$4"
+    exit 0
+fi
+
+COMPUTE_SERVER_IP="${3:-}"
 if [ "${IS_COMPUTE_SERVER_UPLOAD}" = true ] && [ -z "${COMPUTE_SERVER_IP}" ]; then
     echo "==> No compute server IP supplied; detecting public IPv4..."
     if ! COMPUTE_SERVER_IP="$(curl -4 -fsS https://api.ip.sb/ip | tr -d '[:space:]')" || [ -z "${COMPUTE_SERVER_IP}" ]; then

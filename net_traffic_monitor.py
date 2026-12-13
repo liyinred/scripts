@@ -7,6 +7,7 @@
 1. 每五分钟统计各网卡的平均上下行速率（bit/s），按接口写入当月 SQLite 数据库。
 2. 可选上报小合云：普通模式按 MAC 汇总，算力服务器模式按 IP 上报指定接口。
 3. 普通日志记录上报结果，异常日志保存失败明细，供下次上报前补报。
+4. 普通模式可按 Unix 秒闭区间单次重报历史流量，不读写 API 日志。
 """
 
 import sqlite3
@@ -23,6 +24,8 @@ import random
 import ast
 import re
 import calendar
+from itertools import groupby
+from operator import itemgetter
 import threading
 
 try:
@@ -159,7 +162,18 @@ def parse_args(argv):
         default=None,
         help='算力服务器流量上报接口使用的当前主机 IP。'
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        '--replay', nargs=2, type=LONG_TYPE, metavar=('START', 'END'),
+        help='普通模式按 time_id 重报，起止 Unix 秒均包含在内。'
+    )
+    args = parser.parse_args(argv)
+    if args.replay:
+        if not args.traffic_api_post or args.ip is not None or is_compute_server_upload_url(args.traffic_upload_url):
+            parser.error('--replay 仅适用于开启上报的普通模式。')
+        start, end = args.replay
+        if not 0 <= start <= end < 253402300800 - BEIJING_UTC_OFFSET:
+            parser.error('请按先后顺序传入有效的 Unix 秒，不能使用毫秒。')
+    return args
 
 
 def is_compute_server_upload_url(traffic_upload_url):
@@ -960,6 +974,16 @@ def post_json_with_retries(url, payload, headers, timeout, max_retries):
         time.sleep(delay_seconds)
 
 
+def post_upload_records(
+    records, traffic_upload_url, is_compute_server_upload=False, ip_address=None
+):
+    """按上报模式构造请求并重试，返回状态码、响应体和请求次数。"""
+    payload = build_traffic_payload(records, is_compute_server_upload, ip_address)
+    return post_json_with_retries(
+        traffic_upload_url, payload, {}, TRAFFIC_UPLOAD_TIMEOUT, TRAFFIC_UPLOAD_MAX_RETRIES
+    )
+
+
 def post_upload_records_with_log(
     records,
     window_start,
@@ -979,13 +1003,8 @@ def post_upload_records_with_log(
     返回:
         tuple: 四元组，依次为是否成功、HTTP 状态码、响应体和请求次数。
     """
-    payload = build_traffic_payload(records, is_compute_server_upload, ip_address)
-    status_code, response_body, attempts = post_json_with_retries(
-        traffic_upload_url,
-        payload,
-        {},
-        TRAFFIC_UPLOAD_TIMEOUT,
-        TRAFFIC_UPLOAD_MAX_RETRIES
+    status_code, response_body, attempts = post_upload_records(
+        records, traffic_upload_url, is_compute_server_upload, ip_address
     )
     append_api_log(window_start, status_code, response_body)
     return is_success_status(status_code), status_code, response_body, attempts
@@ -1202,6 +1221,11 @@ def load_records_by_time_id(window_start):
         )
         return []
 
+    return load_records_in_range(db_path, window_start, window_start)
+
+
+def load_records_in_range(db_path, start, end):
+    """查询单个月库中闭区间内的记录，按窗口和接口排序，上报前释放数据库连接。"""
     conn = sqlite3.connect(db_path)
     try:
         cursor = conn.cursor()
@@ -1209,14 +1233,55 @@ def load_records_by_time_id(window_start):
             '''
             SELECT time_id, iface, mac, rx_speed, tx_speed
             FROM {table_name}
-            WHERE time_id = ?
-            ORDER BY iface
+            WHERE time_id BETWEEN ? AND ?
+            ORDER BY time_id, iface
             '''.format(table_name=TABLE_NAME),
-            (LONG_TYPE(window_start),)
+            (LONG_TYPE(start), LONG_TYPE(end))
         )
         return cursor.fetchall()
     finally:
         conn.close()
+
+
+def iter_monthly_db_paths(start, end):
+    """按北京时间依次生成起止 Unix 秒覆盖的月库路径。"""
+    while start <= end:
+        yield get_monthly_db_path(start)
+        current = get_beijing_time_tuple(start)
+        days = calendar.monthrange(current.tm_year, current.tm_mon)[1]
+        start = calendar.timegm((current.tm_year, current.tm_mon, days, 0, 0, 0)) + 86400 - BEIJING_UTC_OFFSET
+
+
+def replay_traffic(traffic_upload_url, start, end):
+    """按时间顺序重报普通流量，仅向终端输出结果，读取或上报失败时返回非零退出码。"""
+    succeeded = failed = read_errors = 0
+    for db_path in iter_monthly_db_paths(start, end):
+        if not os.path.isfile(db_path):
+            logger.warning("跳过不存在的月库 %s", db_path)
+            continue
+        try:
+            records = load_records_in_range(db_path, start, end)
+        except sqlite3.Error as exc:
+            logger.error("读取月库 %s 失败: %s", db_path, exc)
+            read_errors += 1
+            continue
+        for time_id, rows in groupby(records, itemgetter(0)):
+            upload_records = filter_upload_records(rows)
+            if not upload_records:
+                continue
+            try:
+                status, _, _ = post_upload_records(upload_records, traffic_upload_url)
+            except Exception as exc:
+                logger.error("重报失败，time_id=%d: %s", time_id, exc)
+                failed += 1
+                continue
+            if is_success_status(status):
+                succeeded += 1
+            else:
+                logger.error("重报失败，time_id=%d，status=%s", time_id, status)
+                failed += 1
+    logger.info("重报完成，成功窗口=%d，失败窗口=%d，读取失败月库=%d", succeeded, failed, read_errors)
+    return 1 if failed or read_errors else 0
 
 
 # ── 网络数据读取 ──────────────────────────────────────────────────────────────
@@ -1818,6 +1883,8 @@ def main(traffic_api_post, traffic_upload_url, ip_address):
 if __name__ == '__main__':
     try:
         args = parse_args(sys.argv[1:])
+        if args.replay:
+            sys.exit(replay_traffic(args.traffic_upload_url, *args.replay))
         main(
             args.traffic_api_post,
             args.traffic_upload_url,

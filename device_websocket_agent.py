@@ -19,6 +19,8 @@ from __future__ import print_function
 
 import argparse
 import base64
+import binascii
+import tempfile
 import hashlib
 import json
 import logging
@@ -145,22 +147,31 @@ def read_text_file(path):
         return None
 
 
-def run_command(command, allow_nonzero=False, error_label=None, env=None):
+def run_command(command, allow_nonzero=False, error_label=None, env=None, format_error=None,
+                cwd=None, success_marker=None, input_data=None):
     """执行命令并解码输出。
 
     参数：command 为 argv，allow_nonzero 接受非零退出码，error_label 指定失败时抛出的错误前缀，env 为环境。
+    format_error 可根据退出码、标准输出和错误输出生成脱敏提示。
+    cwd 仅设置子进程工作目录，input_data 为可选的标准输入字节串。
+    success_marker 指定成功时必须在标准输出或错误输出中出现的字节串。
     返回值：文本或 None。
     """
     try:
         process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd,
+            stdin=subprocess.PIPE if input_data is not None else None
         )
-        stdout_data, stderr_data = process.communicate()
+        stdout_data, stderr_data = process.communicate(input_data)
     except OSError as exc:
         if error_label:
             raise RuntimeError("无法启动%s: %s" % (error_label, exc))
         return None
-    if process.returncode != 0 and not allow_nonzero:
+    missing_marker = (success_marker and success_marker not in stdout_data
+                      and success_marker not in stderr_data)
+    if (process.returncode != 0 and not allow_nonzero) or missing_marker:
+        if format_error is not None:
+            raise RuntimeError(format_error(process.returncode, stdout_data, stderr_data))
         if error_label:
             error_text = (stderr_data or stdout_data or b"").decode("utf-8", "ignore").strip()
             raise RuntimeError(error_text or "%s执行失败，退出码 %s" % (error_label, process.returncode))
@@ -1152,6 +1163,24 @@ def build_websocket_url(server_url, device_id, machine_id):
     )
 
 
+def bind_supplier(websocket_url, machine_id, token):
+    """复用连接地址和设备身份，通过一次性 HTTP 请求绑定供应商，凭据只走标准输入。"""
+    if not re.match(r"^(?=.*[A-Za-z])(?=.*[0-9])[A-Za-z0-9]{6}\Z", token):
+        raise ValueError("供应商 token 必须为六位英文字母和数字的组合")
+    parsed = urlparse(websocket_url)
+    scheme = "https" if parsed.scheme == "wss" else "http"
+    url = "%s://%s%s/bind-supplier" % (scheme, parsed.netloc, parsed.path.rsplit("/", 1)[0])
+    payload = json.dumps({"machineId": machine_id, "token": token}).encode("utf-8")
+    response = run_command(
+        ["curl", "-q", "-fsS", "--max-time", "30", "-H", "Content-Type: application/json",
+         "--data-binary", "@-", url],
+        input_data=payload, error_label="供应商认证"
+    )
+    result = json.loads(response or "{}")
+    if not isinstance(result, dict) or result.get("data") is not True or result.get("code") != 200:
+        raise RuntimeError("未收到供应商绑定成功确认")
+
+
 def parse_websocket_url(websocket_url):
     """解析 WebSocket URL。"""
     parsed_url = urlparse(websocket_url)
@@ -1354,8 +1383,303 @@ def send_json_message(sock, payload):
     send_websocket_frame(sock, OPCODE_TEXT, message)
 
 
-def build_command_response(command_message):
-    """根据后端指令构造响应消息。"""
+BUSINESS_TOKENS = {"PCDN": "9b3bc1", "ACDN": "731de3"}
+BUSINESS_CONFIG_PATH = "/etc/pcdn/pcdn.conf"
+INSTALLER_VERSION = "0.7.24"
+INSTALLER_NAME = "installer-%s.tar.gz" % INSTALLER_VERSION
+INSTALLER_DIR = "/root/installer-amd64-%s" % INSTALLER_VERSION
+INSTALLER_URL = "https://pcdn-tx-1327241258.cos.ap-guangzhou.myqcloud.com/" + INSTALLER_NAME
+
+# 清理路径固定，不拼接请求参数。
+SWITCH_CLEANUP = r"""
+set -eu
+cd /root
+for dir in pcdn_index_data storage{1..20}_ssd; do
+    [[ -d "/pcdn_data/$dir" ]] || continue
+    find "/pcdn_data/$dir" -mindepth 1 -delete
+done
+for dir in pcdn_index_data storage{1..10}_hdd; do
+    [[ -d "/pcdn_data_hdd/$dir" ]] || continue
+    find "/pcdn_data_hdd/$dir" -mindepth 1 -delete
+done
+systemctl stop kubelet
+# 重试时上一次清理可能已停止 Docker，仅在明确停止时跳过守护进程命令。
+docker_state=$(systemctl show docker.service -p ActiveState)
+case "$docker_state" in
+    ActiveState=active)
+        containers=$(docker ps -aq)
+        if [[ -n "$containers" ]]; then docker rm -f $containers; fi
+        ;;
+    ActiveState=inactive) ;;
+    *)
+        echo "Unexpected Docker service state: $docker_state" >&2
+        exit 1
+        ;;
+esac
+rm -rf /tmp/*
+journalctl --vacuum-time=3d
+# 保留原命令的短路行为，-delete 只作用于 .old。
+find /var/log -name '*.gz' -o -name '*.old' -delete
+if [[ "$docker_state" == ActiveState=active ]]; then
+    docker image prune -a -f
+fi
+# 保留挂载点及其父目录，只清空 Secret tmpfs 内的文件和子目录。
+pods=/var/lib/kubelet/pods
+if [[ -d "$pods" ]]; then
+    mounts=$(findmnt -rn -o TARGET,FSTYPE)
+    secret_path='^[^/]+/volumes/kubernetes\.io~secret/[^/]+$'
+    filters=(-mindepth 1 -xdev)
+    while read -r target fstype; do
+        [[ "$target" == "$pods/"* ]] || continue
+        filters+=('!' -path "$target")
+        relative=${target#"$pods/"}
+        if [[ "$fstype" == tmpfs && "$relative" =~ $secret_path ]]; then
+            find "$target" -xdev -mindepth 1 -delete
+        else
+            # 同一文件系统的 bind mount 无法仅靠 -xdev 排除。
+            filters+=('!' -path "$target/*")
+        fi
+    done <<< "$mounts"
+    # -delete 按深度优先遍历，仅删除已清空的目录，保留挂载点的祖先。
+    find "$pods" "${filters[@]}" \( '!' -type d -o -empty \) -delete
+fi
+systemctl stop docker
+rm -rf /var/lib/docker/*
+"""
+
+
+# CentOS 7 的 Python 2.7 无内置 ipaddress，按网络前缀排除非公网地址。
+NON_PUBLIC_IPV4 = (
+    ("0.0.0.0", 8), ("10.0.0.0", 8), ("100.64.0.0", 10), ("127.0.0.0", 8),
+    ("169.254.0.0", 16), ("172.16.0.0", 12), ("192.0.0.0", 24),
+    ("192.0.2.0", 24), ("192.88.99.0", 24), ("192.168.0.0", 16),
+    ("198.18.0.0", 15), ("198.51.100.0", 24), ("203.0.113.0", 24),
+    ("224.0.0.0", 3),
+)
+
+
+NON_PUBLIC_IPV6 = (
+    ("2001::", 23), ("2001:db8::", 32), ("2002::", 16), ("3fff::", 20),
+)
+
+
+def is_public_binding(address):
+    """判断本地地址是否为公网单播地址，排除私网、共享及文档等特殊网段。"""
+    if address in ("192.0.0.9", "192.0.0.10"):
+        return True
+    family, excluded = socket.AF_INET, NON_PUBLIC_IPV4
+    if ":" in address:
+        family, excluded = socket.AF_INET6, NON_PUBLIC_IPV6
+    try:
+        packed = socket.inet_pton(family, address)
+    except socket.error:
+        return False
+    value = int(binascii.hexlify(packed), 16)
+    # IPv6 只接受 2000::/3 中的全球单播地址。
+    if family == socket.AF_INET6 and value >> 125 != 1:
+        return False
+    for network, bits in excluded:
+        start = int(binascii.hexlify(socket.inet_pton(family, network)), 16)
+        shift = len(packed) * 8 - bits
+        if value >> shift == start >> shift:
+            return False
+    return True
+
+
+def collect_default_route_interfaces():
+    """读取 IPv4/IPv6 主表默认出口，包含备用和多路径路由，排除 VLAN 策略表。"""
+    names = set()
+    for family in ("-4", "-6"):
+        output = run_command(["ip", family, "-o", "route", "show", "table", "main",
+                              "exact", "default"], error_label="读取默认路由")
+        for line in (output or "").splitlines():
+            if line.startswith(("blackhole ", "unreachable ", "prohibit ", "throw ")):
+                continue
+            devices = re.findall(r"(?:^|\s)dev\s+([^\s\\]+)", line)
+            if not devices:
+                raise RuntimeError("无法识别默认路由接口，已停止业务操作")
+            names.update(devices)
+    return names
+
+
+def ensure_business_route_safe(name, confirmed, defaults=None):
+    """仅允许已单独确认风险的接口修改默认出口。"""
+    if defaults is None:
+        defaults = collect_default_route_interfaces()
+    if name in defaults and name not in confirmed:
+        raise ValueError("所选接口为默认路由，请重新选择并确认断网风险")
+
+
+def collect_business_interfaces():
+    """按接口保留首个有效公网 IPv4、IPv6，并标记默认出口。"""
+    output = run_command(["ip", "-o", "addr", "show", "scope", "global"],
+                         error_label="读取本机网络地址")
+    addresses = {}
+    for line in (output or "").splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[2] not in ("inet", "inet6"):
+            continue
+        if "tentative" in fields or "dadfailed" in fields:
+            continue
+        address = fields[3].split("/")[0]
+        if is_public_binding(address):
+            name = fields[1].split("@")[0]
+            key = "publicIpv4" if fields[2] == "inet" else "publicIpv6"
+            addresses.setdefault(name, {}).setdefault(key, address)
+    defaults = collect_default_route_interfaces()
+    return [dict(item, isDefaultRoute=item["name"] in defaults, **addresses[item["name"]])
+            for item in collect_base_network_interfaces() if item["name"] in addresses]
+
+
+def validate_business_interfaces(interfaces, confirmed):
+    """清理前重新核对接口快照和默认路由，按选择顺序返回可操作的接口名。"""
+    snapshot = collect_business_interfaces()
+    current = dict((item["name"], item["macAddress"]) for item in snapshot)
+    defaults = set(item["name"] for item in snapshot if item["isDefaultRoute"])
+    names = []
+    for item in interfaces:
+        name = item["name"]
+        if (name not in current or name in names or re.search(r"[,\s/]", name)
+                or current[name] != item["macAddress"]):
+            raise ValueError("公网 IP 绑定、接口或 MAC 已变化，请重新选择")
+        ensure_business_route_safe(name, confirmed, defaults)
+        names.append(name)
+    if not names:
+        raise ValueError("请选择网络接口")
+    return names
+
+
+def generate_business_mac():
+    """预生成本地单播 MAC，供验收单与实际接入共用。"""
+    octets = bytearray(os.urandom(6))
+    # 首字节仅固定本地管理位和单播位，其余位保留随机值。
+    octets[0] = (octets[0] & 0xfc) | 0x02
+    return ":".join("%02x" % octet for octet in octets)
+
+
+def prepare_business_acceptance():
+    """采集接口与 SSH 端口，预生成地址并声明支持接入后的 company 校验。"""
+    interfaces = collect_business_interfaces()
+    for item in interfaces:
+        item["plannedMac"] = generate_business_mac()
+    return {"networkInterfaces": interfaces, "sshPort": read_ssh_port(),
+            "supportsCompanyCheck": True}
+
+
+def change_business_mac(name, confirmed, mac):
+    """复核默认路由，在线设置指定 MAC 并校验实际地址。"""
+    ensure_business_route_safe(name, confirmed)
+    run_command(["ip", "link", "set", "dev", name, "address", mac],
+                error_label="在线修改 MAC")
+    if read_network_interface_mac(name) != mac:
+        raise RuntimeError("网卡 MAC 校验失败")
+    return mac
+
+
+def write_business_config(names, macs):
+    """按相同顺序原子覆盖业务 MAC 和接口配置。"""
+    directory = os.path.dirname(BUSINESS_CONFIG_PATH)
+    if not os.path.isdir(directory):
+        os.makedirs(directory)
+    content = "macs %s\nnics %s\n" % (",".join(macs), ",".join(names))
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as config:
+        config.write(content.encode("utf-8"))
+    os.rename(config.name, BUSINESS_CONFIG_PATH)
+
+
+def verify_business_company():
+    """接入后读取最终配置，要求至少一条完整的 company 指令匹配允许值。"""
+    content = read_text_file(BUSINESS_CONFIG_PATH)
+    if not content:
+        raise RuntimeError(u"无法读取 /etc/pcdn/pcdn.conf 或文件为空，请检查安装结果")
+    for line in content.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "company" and fields[1] in ("XiaoHeZhuanXian", "XiaoHe"):
+            return
+    raise RuntimeError(u"/etc/pcdn/pcdn.conf 未找到有效配置：company XiaoHeZhuanXian 或 company XiaoHe")
+
+
+def format_join_error(code, stdout, stderr):
+    """保留 edgeadm 退出码及两路输出尾部，去除终端颜色和业务凭据。"""
+    parts = [u"edgeadm join 执行失败，退出码 %s" % code if code else
+             u"edgeadm join 退出码为 0，但未输出安装成功标志，请检查注册结果"]
+    for label, output in ((u"stderr", stderr), (u"stdout", stdout)):
+        text = (output or b"").decode("utf-8", "replace").strip()
+        text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
+        for token in BUSINESS_TOKENS.values():
+            text = re.sub(re.escape(token), "***", text, flags=re.I)
+        text = re.sub(r"(?i)((?:token|password|secret|authorization)[\"']?[\s:=]+[\"']?(?:bearer\s+)?)[^\s,\"']+",
+                      r"\1***", text)
+        if text:
+            parts.append(u"%s: %s" % (label, text[-1000:]))
+    return u"\n".join(parts)
+
+
+def join_business(message, results=None):
+    """清理前核对验收 MAC，按接口顺序改址并写入配置，接入后校验最终 company 配置。"""
+    def report(stage):
+        """通过会话结果队列上报当前阶段，由主线程串行发送。"""
+        if results is not None:
+            results.put({"type": "command_progress", "requestId": message.get("requestId"),
+                         "stage": stage})
+
+    report("validate")
+    mode = message.get("mode")
+    token = BUSINESS_TOKENS.get(message.get("businessType"))
+    if mode not in ("join", "switch") or not token:
+        raise ValueError("业务模式或类型无效")
+    interfaces = message["interfaces"]
+    confirmed = set(item["name"] for item in interfaces
+                    if item.get("defaultRouteConfirmed") is True)
+    names = validate_business_interfaces(interfaces, confirmed)
+    if message.get("command") == "join_business_accepted":
+        macs = [item["plannedMac"] for item in interfaces]
+        if (len(set(macs)) != len(names)
+                or set(macs).intersection(item["macAddress"] for item in interfaces)
+                or not all(re.match(r"^[0-9a-f][26ae](:[0-9a-f]{2}){5}\Z", mac) for mac in macs)):
+            raise ValueError("验收单 MAC 不合法或重复")
+    else:
+        macs = [generate_business_mac() for name in names]
+    if mode == "switch":
+        report("cleanup")
+        run_command(["bash", "-c", SWITCH_CLEANUP], error_label="清理旧业务")
+    report("mac")
+    for name, mac in zip(names, macs):
+        change_business_mac(name, confirmed, mac)
+    report("config")
+    write_business_config(names, macs)
+    report("download")
+    archive = "/root/" + INSTALLER_NAME
+    run_command(["curl", "-fsSL", "--retry", "3", "--max-time", "180",
+                 "-o", archive, INSTALLER_URL], error_label="下载安装包")
+    report("extract")
+    run_command(["tar", "-zxvf", archive, "-C", "/root"], error_label="解压安装包")
+    report("join")
+    run_command(["./edgeadm", "join", "--token", token], cwd=INSTALLER_DIR,
+                error_label="edgeadm join", format_error=format_join_error,
+                success_marker=b"install edge node succeed")
+    report("verifyCompany")
+    verify_business_company()
+    return {"joined": True, "companyVerified": True}
+
+
+def exception_text(exc):
+    """保留异常中的 Unicode 原文，兼容 Python 2 的 UTF-8 字节串异常。"""
+    if len(exc.args) == 1:
+        message = exc.args[0]
+        if isinstance(message, TEXT_TYPE):
+            return message
+        if isinstance(message, bytes):
+            return message.decode("utf-8", "replace")
+    try:
+        return TEXT_TYPE(exc)
+    except UnicodeError:
+        fallback = repr(exc)
+        return fallback if isinstance(fallback, TEXT_TYPE) else fallback.decode("utf-8", "replace")
+
+
+def build_command_response(command_message, results=None):
+    """构造最终指令响应，业务进度通过可选会话队列单独发送。"""
     request_id = command_message.get("requestId")
     command = command_message.get("command")
     response = {
@@ -1378,6 +1702,12 @@ def build_command_response(command_message):
             )
         elif command == "disable_upload_limit":
             response["data"] = execute_upload_limit_command(False)
+        elif command == "collect_business_interfaces":
+            response["data"] = {"networkInterfaces": collect_business_interfaces()}
+        elif command == "prepare_business_acceptance":
+            response["data"] = prepare_business_acceptance()
+        elif command in ("join_business", "join_business_protected", "join_business_accepted"):
+            response["data"] = join_business(command_message, results)
         elif command == "bandwidth_test":
             response["data"] = execute_bandwidth_test(
                 command_message.get("serverIp"),
@@ -1388,7 +1718,7 @@ def build_command_response(command_message):
             response["error"] = "unsupported command: %s" % command
     except Exception as exc:
         response["success"] = False
-        response["error"] = str(exc)
+        response["error"] = exception_text(exc)
         response["data"] = {}
     return response
 
@@ -1547,7 +1877,7 @@ def handle_terminal_message(sock, payload, terminal_sessions):
             send_json_message(
                 sock,
                 build_terminal_message(
-                    "terminal_error", terminal_id, error=str(exc)
+                    "terminal_error", terminal_id, error=exception_text(exc)
                 ),
             )
     elif message_type == "terminal_input":
@@ -1618,7 +1948,7 @@ class CommandWorker(object):
         thread.start()
 
     def run(self):
-        """顺序执行有效会话的任务。
+        """顺序执行有效会话的任务，隔离单次响应构造异常并继续处理后续命令。
 
         参数：无。
         返回值：None，持续运行。
@@ -1627,7 +1957,17 @@ class CommandWorker(object):
             payload, results, active = self.jobs.get()
             try:
                 if active.is_set():
-                    response = build_command_response(payload)
+                    try:
+                        response = build_command_response(payload, results)
+                    except Exception:
+                        logger.exception("Failed to build command response")
+                        response = {
+                            "type": "command_result",
+                            "requestId": payload.get("requestId"),
+                            "success": False,
+                            "error": u"设备代理生成响应失败，请检查服务日志",
+                            "data": {},
+                        }
                     if active.is_set():
                         results.put(response)
             finally:
@@ -1635,7 +1975,7 @@ class CommandWorker(object):
 
 
 def handle_websocket_session(websocket_url, timeout_seconds, command_worker):
-    """处理连接。
+    """转发会话进度和结果，仅在收到最终结果时减少待处理任务数。
 
     参数：websocket_url、timeout_seconds 为连接配置，command_worker 为共享 worker。
     返回值：None。
@@ -1669,7 +2009,8 @@ def handle_websocket_session(websocket_url, timeout_seconds, command_worker):
                     response = results.get_nowait()
                 except Empty:
                     break
-                pending_commands -= 1
+                if response.get("type") == "command_result":
+                    pending_commands -= 1
                 send_json_message(sock, response)
             fd_to_session = {
                 session.fd: session for session in terminal_sessions.values()
@@ -1730,13 +2071,15 @@ def parse_args(argv):
         default=DEFAULT_SOCKET_TIMEOUT,
         help="Socket timeout in seconds.",
     )
+    parser.add_argument("--bind-supplier", action="store_true",
+                        help="Read supplier token from stdin, bind once and exit.")
     return parser.parse_args(argv)
 
 
 def main(argv):
     """脚本入口函数。
 
-    功能：生成设备标识并按配置循环建立 WebSocket 连接。
+    功能：生成设备标识，按部署参数执行一次性供应商绑定或循环建立 WebSocket 连接。
     参数：argv 为不包含脚本名的命令行参数列表。
     返回值：int，进程退出码。
     """
@@ -1749,6 +2092,9 @@ def main(argv):
             device_id,
             machine_id,
         )
+        if args.bind_supplier:
+            bind_supplier(websocket_url, machine_id, sys.stdin.readline().strip())
+            return 0
     except (RuntimeError, ValueError) as exc:
         logger.error("%s", exc)
         return 2

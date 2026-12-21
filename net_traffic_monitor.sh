@@ -4,7 +4,7 @@
 # command -v curl >/dev/null 2>&1 || sudo yum install -y --nogpgcheck curl && curl -fSL "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh" | sudo bash -s -- true http://<ip>:8000/api/traffic/upload
 # command -v curl >/dev/null 2>&1 || sudo yum install -y --nogpgcheck curl && curl -fSL "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh" | sudo bash -s -- true http://<ip>:8000/api/traffic/compute-server-upload [ip]
 # 重报模式
-# curl -fsSL "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh" | sudo bash -s -- true "http://<ip>:8000/api/traffic/upload" 1797130800 1797154200
+# curl -fSL "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh" | sudo bash -s -- true "http://<ip>:8000/api/traffic/upload" 1797130800 1797154200
 
 set -e
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Author: wenhao
 # Example:
-# curl -fSL https://gitee.com/liyinred/scripts/raw/master/deploy_device_websocket.sh | sudo bash -s -- https://example.com --supplier-token
+# curl -fSL https://gitee.com/liyinred/scripts/raw/master/deploy_device_websocket.sh | sudo bash -s -- https://example.com --supplier-token "$SUPPLIER_TOKEN"
 
 # journalctl -u device-websocket -n 100 --no-pager
 
@@ -10,9 +10,9 @@ set -euo pipefail
 SERVER_URL=""
 SUPPLIER_TOKEN=""
 
-# 输出部署参数说明并结束执行。
+# 显示非交互式部署用法并退出。
 usage() {
-    echo "Usage: $0 <server-url> [--supplier-token [六位字母数字组合]]  或  $0 --server-url <url> [--supplier-token [六位字母数字组合]]"
+    echo "Usage: $0 <server-url> [--supplier-token <token>]  或  $0 --server-url <url> [--supplier-token <token>]"
     exit 1
 }
 
@@ -28,11 +28,8 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --supplier-token|--supplier-token=*)
-            if [[ "$1" == --supplier-token && $# -eq 1 ]]; then
-                read -r -s -p "请输入六位供应商认证 token: " SUPPLIER_TOKEN </dev/tty
-                echo
-                shift
-            elif [[ "$1" == --supplier-token ]]; then
+            if [[ "$1" == --supplier-token ]]; then
+                [[ $# -ge 2 ]] || usage
                 SUPPLIER_TOKEN="$2"
                 shift 2
             else

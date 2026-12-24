@@ -2,17 +2,15 @@
 # -*- coding: utf-8 -*-
 # Author: wenhao
 """
-CentOS7 主机 WebSocket 连接脚本（Python 2.7 兼容）。
+CentOS 7 设备 WebSocket 代理（兼容 Python 2.7）。
 
-功能：
-1. 基于 machine-id 和 salt 生成稳定的 v2 device_id。
-2. 建立后端 WebSocket 长连接，支持 Ping/Pong 和断线自动重连。
-3. 按指令采集系统镜像、内存、磁盘容量与健康度、CPU、MAC 和公网 IPv4。
-4. 按指令采集设备验收所需的网卡、内外网 IP 和 SSH 端口信息。
-5. 按 HH:MM 起止时间和指定速率安装上行限速 cron，或移除 cron 并解除限速。
-6. 按指令执行 iperf3 带宽压测，解析 receiver 速率并估算 sender 重传率。
-7. 通过 pty 提供远程交互终端，支持输入、输出、窗口调整和会话关闭。
-8. 使用后台 worker 串行执行普通命令并回传结果，避免阻塞 WebSocket 通信。
+功能模块
+1. 设备身份：生成稳定的设备标识，支持绑定供应商。
+2. 连接与指令：维护心跳、断线重连，串行执行指令并上报进度和结果。
+3. 信息采集：读取系统、硬件、网络接口及验收所需的 SSH 端口信息。
+4. 带宽管理：设置或解除定时上行限速，执行 iperf3 压测。
+5. 业务管理：接入或切换业务，支持独立在线换 MAC，改址前复核默认路由和管理出口。
+6. 远程终端：通过 PTY 提供交互式 Shell。
 """
 
 from __future__ import print_function
@@ -128,8 +126,10 @@ logger = logging.getLogger(__name__)
 
 try:
     TEXT_TYPE = unicode
+    STRING_TYPES = (basestring,)
 except NameError:
     TEXT_TYPE = str
+    STRING_TYPES = (str,)
 
 try:
     INTEGER_TYPES = (int, long)
@@ -149,14 +149,11 @@ def read_text_file(path):
 
 def run_command(command, allow_nonzero=False, error_label=None, env=None, format_error=None,
                 cwd=None, success_marker=None, input_data=None):
-    """执行命令并解码输出。
+    """执行命令并返回解码后的标准输出，无输出时返回 None。
 
-    参数：command 为 argv，allow_nonzero 接受非零退出码，error_label 指定失败时抛出的错误前缀，env 为环境。
-    format_error 可根据退出码、标准输出和错误输出生成脱敏提示。
-    cwd 仅设置子进程工作目录，input_data 为可选的标准输入字节串。
-    success_marker 指定成功时必须在标准输出或错误输出中出现的字节串。
-    返回值：文本或 None。
-    """
+    allow_nonzero 允许非零退出码，success_marker 要求任一输出流包含指定字节串。
+    失败时默认返回 None，可通过 error_label 或 format_error 抛出 RuntimeError。
+    format_error 接收退出码、标准输出和标准错误，可用于脱敏。"""
     try:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd,
@@ -180,17 +177,12 @@ def run_command(command, allow_nonzero=False, error_label=None, env=None, format
 
 
 def validate_upload_limit_config(start, end, rate):
-    """校验后端下发的设备限速配置。
-
-    功能：校验 HH:MM 时间和正整数速率，兼容旧版后端下发的整数小时。
-    参数：start 为开始时间；end 为结束时间；rate 为限速速率，单位为 mbit。
-    返回值：tuple，依次包含 HH:MM 格式的 start、end 和整数 rate。
-    """
+    """接受整数小时或 HH:MM 字符串，返回 HH:MM 起止时间和正整数速率（Mbit/s）。"""
     times = []
     for value in (start, end):
         if not isinstance(value, bool) and isinstance(value, INTEGER_TYPES) and 0 <= value <= 23:
             value = "%02d:00" % value
-        if not isinstance(value, TEXT_TYPE) or not re.match(r"^([01][0-9]|2[0-3]):[0-5][0-9]\Z", value):
+        if not isinstance(value, STRING_TYPES) or not re.match(r"^([01][0-9]|2[0-3]):[0-5][0-9]\Z", value):
             raise ValueError("限速开始时间和结束时间必须为 HH:MM 格式")
         times.append(value)
     start, end = times
@@ -204,14 +196,7 @@ def validate_upload_limit_config(start, end, rate):
 
 
 def execute_upload_limit_command(enabled, start="20:00", end="22:00", rate=50):
-    """执行设备上行限速状态切换命令。
-
-    功能：通过固定的 bash pipeline 安装或移除 device_upload_limit cron，并校验退出码；
-        安装时将已校验配置填充到命令模板。
-    参数：enabled 为 True 时安装限速 cron，为 False 时移除限速 cron；start 为 HH:MM 开始时间；
-        end 为 HH:MM 结束时间；rate 为限速速率，单位为 mbit。
-    返回值：dict，命令成功时返回空数据对象供 WebSocket 响应使用。
-    """
+    """按 enabled 安装或移除上行限速定时任务，成功时返回空字典。"""
     if enabled:
         start, end, rate = validate_upload_limit_config(start, end, rate)
         command = ENABLE_UPLOAD_LIMIT_COMMAND.format(start=start, end=end, rate=rate)
@@ -224,12 +209,7 @@ def execute_upload_limit_command(enabled, start="20:00", end="22:00", rate=50):
 
 
 def validate_bandwidth_test_config(server_ip, duration_seconds):
-    """校验后端下发的带宽压测配置。
-
-    功能：确保服务器地址为完整 IPv4，压测时间为允许范围内的整数。
-    参数：server_ip 为 iperf3 服务端 IPv4；duration_seconds 为压测秒数。
-    返回值：tuple，依次包含规范化 IPv4 和压测秒数。
-    """
+    """校验并返回 iperf3 服务端 IPv4 地址和压测时长（秒）。"""
     normalized_server_ip = (server_ip or "").strip()
     ip_segments = normalized_server_ip.split(".")
     if len(ip_segments) != 4 or any(
@@ -249,13 +229,9 @@ def validate_bandwidth_test_config(server_ip, duration_seconds):
 
 
 def parse_iperf3_bandwidth_test_output(output):
-    """解析 iperf3 文本汇总行并计算带宽压测结果。
+    """从 iperf3 汇总行计算接收速率 bitrateBps 和重传率 retransmissionRate（%）。
 
-    功能：使用 receiver 汇总行计算 bps；使用 sender 的 Retr 与传输字节数，按每包
-        1500 bytes 估算总包数并计算重传率百分比。
-    参数：output 为 iperf3 标准输出文本。
-    返回值：dict，包含整数 bitrateBps 和保留两位小数的 retransmissionRate。
-    """
+    按每包 1500 字节估算发送包数，结合 sender 的 Retr 计算重传率，保留两位小数。"""
     summaries = {}
     for raw_line in (output or "").splitlines():
         summary_match = IPERF3_SUMMARY_PATTERN.match(raw_line.strip())
@@ -290,12 +266,7 @@ def parse_iperf3_bandwidth_test_output(output):
 
 
 def execute_bandwidth_test(server_ip, duration_seconds):
-    """执行 iperf3 带宽压测并返回解析结果。
-
-    功能：以安全 argv 方式执行 iperf3 -c <ip> -t <seconds>，并解析其汇总输出。
-    参数：server_ip 为 iperf3 服务端 IPv4；duration_seconds 为压测秒数。
-    返回值：dict，包含 receiver 压测速率 bps 和估算重传率百分比。
-    """
+    """执行 iperf3 压测，返回接收速率（bps）和估算重传率（%）。"""
     server_ip, duration_seconds = validate_bandwidth_test_config(
         server_ip, duration_seconds
     )
@@ -309,12 +280,7 @@ def execute_bandwidth_test(server_ip, duration_seconds):
 
 
 def parse_tcp_port(port_text):
-    """解析 TCP 端口文本。
-
-    功能：将命令输出中的端口文本转换为合法 TCP 端口号。
-    参数：port_text 为待解析的端口文本。
-    返回值：int 或 None，合法时返回端口号，缺失或非法时返回 None。
-    """
+    """解析 TCP 端口号，缺失或无效时返回 None。"""
     try:
         port = int((port_text or "").strip())
     except (TypeError, ValueError):
@@ -325,13 +291,7 @@ def parse_tcp_port(port_text):
 
 
 def read_ssh_port():
-    """读取当前设备 SSH 端口。
-
-    功能：通过 ss 命令结合 SSH_CONNECTION 环境变量读取当前 SSH 连接的本地端口；
-        命令无法读取合法端口时返回 SSH 默认端口 22。
-    参数：无。
-    返回值：int，当前设备 SSH 端口号。
-    """
+    """通过 ss 和 SSH_CONNECTION 获取 SSH 本地端口，失败时默认使用 22。"""
     current_port = parse_tcp_port(
         run_command(["/bin/sh", "-c", SSH_CONNECTION_PORT_COMMAND])
     )
@@ -357,12 +317,7 @@ def read_machine_id():
 
 
 def generate_device_id(machine_id):
-    """根据 salt 和 machine_id 生成 v2 device_id。
-
-    功能：使用 SHA256(salt + machine_id) 生成稳定的设备标识。
-    参数：machine_id 为当前主机的 machine-id。
-    返回值：str，摘要前 12 字节经 URL-safe Base64 编码得到的 16 字符 v2 device_id。
-    """
+    """对 salt 与 machine_id 的 SHA256 摘要前 12 字节做 URL-safe Base64 编码，生成 v2 设备标识。"""
     digest_source = DEVICE_ID_SALT + machine_id
     digest = hashlib.sha256(digest_source.encode("utf-8")).digest()
     device_id = base64.urlsafe_b64encode(digest[:12]).decode("ascii")
@@ -370,12 +325,7 @@ def generate_device_id(machine_id):
 
 
 def parse_lscpu_fields(output):
-    """解析 lscpu 输出字段。
-
-    功能：将 lscpu 的 key: value 文本输出解析为字段字典，字段名统一转为小写。
-    参数：output 为 lscpu 命令标准输出文本。
-    返回值：dict，key 为小写字段名，value 为字段文本；输出为空时返回空字典。
-    """
+    """将 lscpu 输出解析为字段字典，字段名统一转为小写。"""
     fields = {}
     for line in (output or "").splitlines():
         if ":" not in line:
@@ -416,12 +366,7 @@ def read_os_image_version():
 
 
 def read_memory_info_kb():
-    """读取 /proc/meminfo 的内存字段。
-
-    功能：解析 /proc/meminfo 中以 kB 为单位的内存指标。
-    参数：无。
-    返回值：dict，key 为内存字段名，value 为 kB 数值；读取失败时返回空字典。
-    """
+    """从 /proc/meminfo 读取以 kB 为单位的内存指标，失败时返回空字典。"""
     content = read_text_file("/proc/meminfo")
     if not content:
         return {}
@@ -441,12 +386,7 @@ def read_memory_info_kb():
 
 
 def read_total_memory_bytes(memory_info):
-    """读取主机总内存字节数。
-
-    功能：读取 /proc/meminfo 中的 MemTotal 并转换为 bytes。
-    参数：memory_info 为一次采集得到的 /proc/meminfo 字段。
-    返回值：int 或 None，成功时返回总内存 bytes，读取失败时返回 None。
-    """
+    """将 MemTotal 转为字节数，缺失时返回 None。"""
     total_memory_kb = memory_info.get("MemTotal")
     if total_memory_kb is None:
         return None
@@ -454,13 +394,9 @@ def read_total_memory_bytes(memory_info):
 
 
 def read_used_memory_bytes(memory_info):
-    """读取主机占用内存字节数。
+    """返回已用内存字节数，无法计算时返回 None。
 
-    功能：优先按 MemTotal - MemAvailable 计算占用内存；MemAvailable 缺失时使用
-        MemFree、Buffers 和 Cached 估算可用内存后再计算。
-    参数：memory_info 为一次采集得到的 /proc/meminfo 字段。
-    返回值：int 或 None，成功时返回占用内存 bytes，读取失败时返回 None。
-    """
+    从 MemTotal 中扣除 MemAvailable，后者缺失时用 MemFree、Buffers 和 Cached 之和估算。"""
     total_memory_kb = memory_info.get("MemTotal")
     if total_memory_kb is None:
         return None
@@ -484,12 +420,7 @@ def is_physical_block_device(device_name):
 
 
 def parse_lsblk_pairs(line):
-    """解析 lsblk -P 输出行。
-
-    功能：将 NAME="sda" TYPE="disk" 形式的 lsblk 文本解析为字段字典。
-    参数：line 为 lsblk -P 输出的单行文本。
-    返回值：dict，key 为字段名，value 为字段值；无法解析时返回空字典。
-    """
+    """将 lsblk -P 的单行输出解析为字段字典。"""
     pairs = {}
     for key, value in re.findall(r'([A-Z]+)="([^"]*)"', line or ""):
         pairs[key] = value
@@ -497,12 +428,7 @@ def parse_lsblk_pairs(line):
 
 
 def get_partition_parent_device_name(device_name):
-    """推导分区所属物理磁盘名称。
-
-    功能：根据 sda1、xvdb2、nvme0n1p1 等分区命名推导父级 block device。
-    参数：device_name 为 lsblk 返回的 NAME 字段。
-    返回值：str 或 None，成功时返回父级物理磁盘名称，无法推导时返回 None。
-    """
+    """根据分区名推导父磁盘名，无法识别时返回 None。"""
     if not device_name:
         return None
     nvme_match = re.match(r"^(nvme\d+n\d+)p\d+$", device_name)
@@ -515,13 +441,7 @@ def get_partition_parent_device_name(device_name):
 
 
 def parse_lsblk_disk_kinds(output):
-    """解析 lsblk 磁盘介质类型输出。
-
-    功能：解析 ``lsblk -dn -o NAME,TYPE,ROTA`` 输出，仅识别 TYPE=disk 的物理
-        block device，并按 ROTA=0/1 分别标记为 SSD/HDD。
-    参数：output 为 lsblk 命令标准输出文本。
-    返回值：dict，key 为物理磁盘名称，value 为 ssd 或 hdd。
-    """
+    """按 lsblk 的 ROTA 值将物理磁盘名映射到 ssd（0）或 hdd（1）。"""
     disk_kinds = {}
     for line in (output or "").splitlines():
         columns = line.split()
@@ -542,15 +462,9 @@ def parse_lsblk_disk_info(
     disk_kinds,
     disk_used_bytes_overrides=None,
 ):
-    """解析 lsblk 磁盘信息输出。
+    """按 disk_kinds 汇总 lsblk 记录中的 SSD/HDD 容量和数量，并生成 diskDetails。
 
-    功能：读取 lsblk -P -b -n 输出，按预先识别的磁盘介质类型汇总物理磁盘容量、
-        数量和基础明细。
-    参数：rows 为已解析的 lsblk 字段列表；disk_kinds 为按物理磁盘名称记录的
-        SSD/HDD 类型；disk_used_bytes_overrides 为按物理磁盘名称提供的占用空间
-        覆盖值，通常来源于 df。
-    返回值：dict，包含 SSD/HDD 汇总字段和 diskDetails 基础明细；明细健康度默认为 UNKNOWN。
-    """
+    disk_used_bytes_overrides 可按磁盘名覆盖占用字节数，健康状态默认为 UNKNOWN。"""
     ssd_total_disk = 0
     hdd_total_disk = 0
     ssd_count = 0
@@ -616,12 +530,7 @@ def parse_lsblk_disk_info(
 
 
 def parse_nonnegative_int(value):
-    """解析非负整数。
-
-    功能：将 lsblk 容量字段转换为非负整数。
-    参数：value 为待解析的数值文本或数值。
-    返回值：int 或 None，合法非负整数时返回数值，否则返回 None。
-    """
+    """解析非负整数，无效时返回 None。"""
     try:
         numeric_value = int(value)
     except (TypeError, ValueError):
@@ -630,12 +539,7 @@ def parse_nonnegative_int(value):
 
 
 def parse_nonnegative_float(value):
-    """解析非负浮点数。
-
-    功能：将 iostat 指标字段转换为有限的非负浮点数。
-    参数：value 为待解析的数值文本或数值。
-    返回值：float 或 None，合法时返回浮点数，否则返回 None。
-    """
+    """解析有限的非负浮点数，无效时返回 None。"""
     try:
         numeric_value = float(value)
     except (TypeError, ValueError):
@@ -646,12 +550,7 @@ def parse_nonnegative_float(value):
 
 
 def parse_iostat_disk_iops(output):
-    """解析各物理磁盘的读取和写入 IOPS。
-
-    功能：解析 iostat -dx 1 2 文本，按最后一次采样表头中的 r/s 和 w/s 列读取 IOPS。
-    参数：output 为 iostat 标准输出文本。
-    返回值：dict，key 为物理磁盘名称，value 为包含 readIops 和 writeIops 的字典。
-    """
+    """从 iostat 最后一次采样的 r/s 和 w/s 列提取各物理磁盘的读写 IOPS。"""
     read_iops_index = None
     write_iops_index = None
     current_sample = {}
@@ -688,23 +587,13 @@ def parse_iostat_disk_iops(output):
 
 
 def collect_disk_iops():
-    """采集当前磁盘读取和写入 IOPS。
-
-    功能：执行两次间隔一秒的 iostat 扩展采样，并使用第二次采样的 r/s 和 w/s 指标。
-    参数：无。
-    返回值：dict，key 为物理磁盘名称，value 为读取和写入 IOPS；命令失败时返回空字典。
-    """
+    """取 iostat 间隔一秒的第二次采样，返回各磁盘的读写 IOPS，失败时返回空字典。"""
     output = run_command(["/bin/sh", "-c", "LC_ALL=C iostat -dx 1 2"])
     return parse_iostat_disk_iops(output)
 
 
 def parse_smart_health(output):
-    """解析 smartctl 健康检查结果。
-
-    功能：从 smartctl -H 输出中识别磁盘整体健康状态。
-    参数：output 为 smartctl 标准输出文本。
-    返回值：str，返回 PASSED、FAILED 或 UNKNOWN。
-    """
+    """从 smartctl -H 输出识别磁盘状态，返回 PASSED、FAILED 或 UNKNOWN。"""
     normalized_output = (output or "").upper()
     if re.search(r"(?:RESULT|STATUS)\s*:\s*(?:PASSED|OK)\b", normalized_output):
         return "PASSED"
@@ -714,13 +603,7 @@ def parse_smart_health(output):
 
 
 def parse_ssd_health_percentage(output):
-    """解析 SSD 剩余健康度百分比。
-
-    功能：读取 smartctl -a 输出中的 Percentage Used，并以 100 减去已用百分比
-        计算剩余健康度，结果限制在 0 至 100。
-    参数：output 为 smartctl 标准输出文本。
-    返回值：int 或 None，成功时返回健康度百分比，字段缺失时返回 None。
-    """
+    """用 100 减去 Percentage Used 得到 SSD 剩余健康度（0～100%），字段缺失时返回 None。"""
     matched = re.search(r"Percentage Used\s*:\s*(\d+)\s*%", output or "", re.I)
     if not matched:
         return None
@@ -728,12 +611,7 @@ def parse_ssd_health_percentage(output):
 
 
 def parse_df_used_bytes(output):
-    """解析 df 输出中的已占用字节数。
-
-    功能：解析 df -B1 -P 输出最后一行的 Used 字段。
-    参数：output 为 df 标准输出文本。
-    返回值：int 或 None，成功时返回非负占用字节数，输出非法时返回 None。
-    """
+    """读取 df -B1 -P 末行的已用字节数，解析失败时返回 None。"""
     lines = [line for line in (output or "").splitlines() if line.strip()]
     if len(lines) < 2:
         return None
@@ -744,25 +622,14 @@ def parse_df_used_bytes(output):
 
 
 def collect_mountpoint_used_bytes(mountpoint):
-    """采集单个挂载点的文件系统占用空间。
-
-    功能：执行 df -B1 -P 获取挂载点的实际文件系统占用字节数。
-    参数：mountpoint 为 lsblk 返回的绝对挂载路径。
-    返回值：int 或 None，成功时返回占用字节数，命令失败时返回 None。
-    """
+    """通过 df 获取挂载点的已用字节数，失败时返回 None。"""
     if not (mountpoint or "").startswith("/"):
         return None
     return parse_df_used_bytes(run_command(["df", "-B1", "-P", mountpoint]))
 
 
 def collect_disk_used_bytes(rows):
-    """按物理磁盘汇总已挂载文件系统占用空间。
-
-    功能：从 lsblk 输出提取磁盘及分区挂载点，通过 df 获取占用空间并按父级
-        物理磁盘名称求和。
-    参数：rows 为已解析的 lsblk 字段列表。
-    返回值：dict，key 为物理磁盘名称，value 为其文件系统占用总字节数。
-    """
+    """按物理磁盘汇总 lsblk 所列挂载点的已用字节数。"""
     disk_used_bytes = {}
     for fields in rows:
         device_name = fields.get("NAME")
@@ -782,14 +649,7 @@ def collect_disk_used_bytes(rows):
 
 
 def collect_disk_health(device_name, disk_type):
-    """采集单块磁盘健康度。
-
-    功能：SSD 先执行 smartctl -a，并根据 Percentage Used 计算剩余健康度百分比；
-        字段缺失时与 HDD 一样执行 smartctl -H，并归一化整体健康状态。
-    参数：device_name 为 lsblk 返回的物理磁盘名称；disk_type 为 SSD 或 HDD。
-    返回值：int 或 str，优先返回 SSD 的 0 至 100 健康度百分比，否则返回 PASSED、
-        FAILED 或 UNKNOWN；无法解析时返回 UNKNOWN。
-    """
+    """SSD 优先返回剩余健康度百分比，其他情况返回 PASSED、FAILED 或 UNKNOWN。"""
     if disk_type == "SSD":
         output = run_command(
             ["smartctl", "-a", "/dev/%s" % device_name],
@@ -806,15 +666,7 @@ def collect_disk_health(device_name, disk_type):
 
 
 def collect_disk_info():
-    """采集主机 SSD/HDD 磁盘总容量和数量。
-
-    功能：执行 lsblk -dn -o NAME,TYPE,ROTA 识别 SSD/HDD，再读取 block device
-        容量和挂载信息；旧版 lsblk 不支持 FSUSED 时降级采集基础字段。随后使用
-        iostat 采集读取和写入 IOPS，并使用 smartctl 读取每块已识别磁盘的健康度。
-    参数：无。
-    返回值：dict，包含 SSD/HDD 汇总字段，以及每块磁盘容量、占用、读取和写入 IOPS
-        和健康度明细。
-    """
+    """汇总 SSD/HDD 数量和容量，并采集各磁盘的容量、占用、读写 IOPS 和健康度。"""
     disk_kind_output = run_command(
         ["lsblk", "-dn", "-o", LSBLK_DISK_KIND_COLUMNS]
     )
@@ -849,22 +701,12 @@ def collect_disk_info():
 
 
 def read_lscpu_fields():
-    """读取 lscpu CPU 信息字段。
-
-    功能：执行 lscpu 命令并解析 CPU 架构、逻辑 CPU 数和物理拓扑字段。
-    参数：无。
-    返回值：dict，key 为 lscpu 小写字段名，value 为字段文本；命令失败时返回空字典。
-    """
+    """执行 lscpu 并返回字段字典，失败时返回空字典。"""
     return parse_lscpu_fields(run_command(["/bin/sh", "-c", "LC_ALL=C lscpu"]))
 
 
 def read_lscpu_positive_int(fields, field_name):
-    """读取 lscpu 正整数字段。
-
-    功能：从 lscpu 字段字典中读取指定字段并转换为正整数。
-    参数：fields 为 parse_lscpu_fields 返回的字段字典；field_name 为小写字段名。
-    返回值：int 或 None，字段存在且为正整数时返回该数值，否则返回 None。
-    """
+    """按小写字段名读取 lscpu 正整数值，缺失或无效时返回 None。"""
     try:
         value = int(fields.get(field_name, ""))
     except (TypeError, ValueError):
@@ -875,12 +717,7 @@ def read_lscpu_positive_int(fields, field_name):
 
 
 def read_cpu_architecture(lscpu_fields):
-    """读取主机 CPU 架构。
-
-    功能：从 lscpu Architecture 字段读取 CPU 架构，并归一化为后端使用的架构名称。
-    参数：lscpu_fields 为 read_lscpu_fields 返回的字段字典。
-    返回值：str 或 None，成功时返回 amd64、arm64、386、arm 或原始小写架构名。
-    """
+    """将 CPU 架构名规范为后端使用的名称，未知架构保留小写原名。"""
     machine_arch = lscpu_fields.get("architecture")
     if not machine_arch:
         return None
@@ -901,22 +738,12 @@ def read_cpu_architecture(lscpu_fields):
 
 
 def read_cpu_thread_count(lscpu_fields):
-    """读取 CPU 线程数。
-
-    功能：从 lscpu CPU(s) 字段读取逻辑 CPU 数，作为 CPU 线程数。
-    参数：lscpu_fields 为 read_lscpu_fields 返回的字段字典。
-    返回值：int 或 None，字段存在且合法时返回线程数，否则返回 None。
-    """
+    """从 lscpu 的 CPU(s) 字段读取线程数，无效时返回 None。"""
     return read_lscpu_positive_int(lscpu_fields, "cpu(s)")
 
 
 def read_cpu_core_count(lscpu_fields):
-    """读取 CPU 物理核心数。
-
-    功能：优先使用 lscpu Socket(s) 与 Core(s) per socket 计算物理核心数。
-    参数：lscpu_fields 为 read_lscpu_fields 返回的字段字典。
-    返回值：int 或 None，拓扑字段合法时返回物理核心数；缺失时回退为 CPU 线程数。
-    """
+    """按插槽数和每插槽核心数计算物理核心数，拓扑信息不足时返回线程数。"""
     socket_count = read_lscpu_positive_int(lscpu_fields, "socket(s)")
     cores_per_socket = read_lscpu_positive_int(lscpu_fields, "core(s) per socket")
     if socket_count is not None and cores_per_socket is not None:
@@ -955,11 +782,7 @@ def read_network_interface_mac(interface_name):
 
 
 def collect_base_network_interfaces():
-    """采集有效接口。
-
-    参数：无。
-    返回值：按原始顺序排列的 name、macAddress 字典列表。
-    """
+    """按原始顺序返回有效接口的名称和 MAC 地址。"""
     interfaces = []
     for name in parse_proc_net_dev_interfaces(read_text_file(PROC_NET_DEV_PATH)):
         if name in IGNORED_PUBLIC_IP_INTERFACE_NAMES:
@@ -971,11 +794,7 @@ def collect_base_network_interfaces():
 
 
 def collect_network_interface_mac_addresses():
-    """采集去重 MAC。
-
-    参数：无。
-    返回值：按接口顺序排列的 MAC 文本列表。
-    """
+    """按接口顺序返回去重后的 MAC 地址列表。"""
     addresses = []
     seen = set()
     for interface in collect_base_network_interfaces():
@@ -987,11 +806,7 @@ def collect_network_interface_mac_addresses():
 
 
 def collect_interface_ipv6_addresses():
-    """一次读取所有接口 IPv6。
-
-    参数：无。
-    返回值：接口名称到地址列表的字典。
-    """
+    """一次读取所有接口的 IPv6 地址，按接口名分组返回。"""
     content = read_text_file("/proc/net/if_inet6")
     if not content:
         return {}
@@ -1014,12 +829,7 @@ def collect_interface_ipv6_addresses():
 
 
 def read_public_ip_with_interface(interface_name, ip_version):
-    """按指定网络接口读取公网 IP。
-
-    功能：调用公网 IP 查询接口，并通过 curl --interface 绑定 iface 查询公网 IPv4 或 IPv6。
-    参数：interface_name 为网络接口名称；ip_version 为 4 或 6。
-    返回值：str 或 None，成功时返回公网 IP 文本。
-    """
+    """通过指定接口查询公网 IPv4 或 IPv6，失败时返回 None。"""
     if interface_name in IGNORED_PUBLIC_IP_INTERFACE_NAMES:
         return None
     curl_flag = "-4" if ip_version == 4 else "-6"
@@ -1050,14 +860,7 @@ def read_public_ip_with_interface(interface_name, ip_version):
 
 
 def collect_network_interfaces():
-    """采集主机网络接口明细。
-
-    功能：遍历 /proc/net/dev 中的 iface，排除 lo、docker0 和无有效 MAC 的接口，
-        读取接口名称、MAC 和可获取的公网 IP。
-    参数：无。
-    返回值：list[dict]，每项包含 name、macAddress、ipv4Addresses、ipv6Addresses、
-        publicIpv4 和 publicIpv6 字段。
-    """
+    """采集有效接口的名称、MAC、本地 IPv6 和公网 IPv4/IPv6，本地 IPv4 列表留空。"""
     interfaces = collect_base_network_interfaces()
     ipv6_addresses = collect_interface_ipv6_addresses()
     for interface in interfaces:
@@ -1072,12 +875,7 @@ def collect_network_interfaces():
 
 
 def collect_public_ipv4():
-    """采集主机公网 IPv4。
-
-    功能：使用配置的首个 IPv4 查询地址和超时时间执行 curl，查询主机公网 IPv4。
-    参数：无。
-    返回值：str 或 None，成功时返回公网 IPv4，未获取到时返回 None。
-    """
+    """查询主机公网 IPv4，失败时返回 None。"""
     lookup_urls = PUBLIC_IP_LOOKUP_URLS.get(4, ())
     if not lookup_urls:
         return None
@@ -1093,12 +891,7 @@ def collect_public_ipv4():
 
 
 def collect_system_info():
-    """采集后端要求的 CentOS7 主机系统信息。
-
-    功能：汇总系统镜像、内存、磁盘、CPU、MAC 地址和公网 IPv4，生成后端可持久化的数据。
-    参数：无。
-    返回值：dict，包含 collect_system_info 指令要求的系统信息字段。
-    """
+    """汇总系统镜像、内存、磁盘、CPU、MAC 地址和公网 IPv4 信息。"""
     lscpu_fields = read_lscpu_fields()
     disk_info = collect_disk_info()
     memory_info = read_memory_info_kb()
@@ -1120,12 +913,7 @@ def collect_system_info():
 
 
 def collect_acceptance_info():
-    """采集设备验收单信息。
-
-    功能：采集验收单导出所需的每个网络接口 iface、MAC、内网 IP、公网 IP 和 SSH 端口信息。
-    参数：无。
-    返回值：dict，包含 networkInterfaces 和 sshPort 字段。
-    """
+    """返回设备验收单所需的网络接口明细和 SSH 端口。"""
     return {
         "networkInterfaces": collect_network_interfaces(),
         "sshPort": read_ssh_port(),
@@ -1133,12 +921,7 @@ def collect_acceptance_info():
 
 
 def build_websocket_url(server_url, device_id, machine_id):
-    """根据后端服务地址构造设备 WebSocket URL。
-
-    功能：将服务地址转换为 WebSocket 地址，并附加 machine-id 与 v2 标识查询参数。
-    参数：server_url 为后端基础地址，device_id 为设备标识，machine_id 为机器标识。
-    返回值：str，可用于建立连接的 WebSocket URL。
-    """
+    """构造设备 WebSocket URL，附加 machine-id 和设备标识版本。"""
     parsed_url = urlparse(server_url)
     if not parsed_url.scheme or not parsed_url.netloc:
         raise ValueError("server_url must include scheme and host")
@@ -1198,11 +981,7 @@ def parse_websocket_url(websocket_url):
 
 
 def create_socket_connection(scheme, host, port, timeout_seconds):
-    """创建 TCP/TLS 连接。
-
-    参数：scheme 为 ws/wss，host、port 为地址，timeout_seconds 为超时秒数。
-    返回值：已连接的 socket。
-    """
+    """建立 TCP 连接，使用 wss 时启用 TLS，返回已连接的 socket。"""
     raw_socket = socket.create_connection((host, port), timeout_seconds)
     if scheme != "wss":
         return raw_socket
@@ -1217,11 +996,7 @@ def create_socket_connection(scheme, host, port, timeout_seconds):
 
 
 def read_http_headers(sock):
-    """读取握手头并保留后续帧。
-
-    参数：sock 为 socket。
-    返回值：头部文本和剩余 bytes。
-    """
+    """读取 HTTP 响应头，返回头部文本和已读到的后续字节。"""
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = sock.recv(4096)
@@ -1247,11 +1022,7 @@ def parse_header_map(header_text):
 
 
 def perform_websocket_handshake(sock, host, port, path):
-    """执行握手。
-
-    参数：sock、host、port、path 为连接信息。
-    返回值：握手后剩余 bytes。
-    """
+    """完成 WebSocket 握手并返回响应头之后已读取的字节。"""
     nonce = base64.b64encode(os.urandom(16)).decode("ascii")
     host_header = host if port in (80, 443) else "%s:%s" % (host, port)
     request = (
@@ -1281,11 +1052,7 @@ def perform_websocket_handshake(sock, host, port, path):
 
 
 def mask_payload(payload, mask_key):
-    """执行 mask/unmask。
-
-    参数：payload 和 mask_key 为 bytes。
-    返回值：处理后的 bytes。
-    """
+    """用 mask_key 对载荷进行异或运算，添加或移除掩码。"""
     key = bytearray(mask_key)
     return bytes(bytearray(
         value ^ key[index % 4]
@@ -1294,11 +1061,7 @@ def mask_payload(payload, mask_key):
 
 
 def send_websocket_frame(sock, opcode, payload):
-    """发送帧。
-
-    参数：sock 为 socket、opcode 为操作码、payload 为内容。
-    返回值：None。
-    """
+    """按指定操作码发送带掩码的 WebSocket 帧。"""
     if isinstance(payload, TEXT_TYPE):
         payload = payload.encode("utf-8")
     payload_length = len(payload)
@@ -1318,21 +1081,14 @@ class WebSocketReader(object):
     """保留尚未完整接收的帧及文本分片。"""
 
     def __init__(self, data=b""):
-        """初始化缓冲。
-
-        参数：data 为握手后剩余 bytes。
-        返回值：None。
-        """
+        """用握手后剩余的字节初始化接收缓冲区。"""
         self.buffer = data
         self.fragments = []
         self.fragmented = False
+        self.network_probe = None
 
     def receive(self, sock):
-        """解析已有缓冲。
-
-        参数：sock 用于回复 Ping。
-        返回值：文本消息列表，关闭以 None 表示。
-        """
+        """解析缓冲区中的完整帧并回复 Ping，返回文本消息列表，其中 None 表示关闭。"""
         messages = []
         while len(self.buffer) >= 2:
             first, second = struct.unpack("!BB", self.buffer[:2])
@@ -1361,6 +1117,8 @@ class WebSocketReader(object):
                 send_websocket_frame(sock, OPCODE_PONG, payload)
                 continue
             if opcode == OPCODE_PONG:
+                if self.network_probe and payload == self.network_probe[0]:
+                    self.network_probe[1].set()
                 continue
             if opcode == OPCODE_TEXT and not self.fragmented:
                 self.fragments = [payload]
@@ -1389,6 +1147,8 @@ INSTALLER_VERSION = "0.7.24"
 INSTALLER_NAME = "installer-%s.tar.gz" % INSTALLER_VERSION
 INSTALLER_DIR = "/root/installer-amd64-%s" % INSTALLER_VERSION
 INSTALLER_URL = "https://pcdn-tx-1327241258.cos.ap-guangzhou.myqcloud.com/" + INSTALLER_NAME
+INSTALLER_NETWORK_WAIT_SECONDS = 300
+NETWORK_PROBE_INTERVAL_SECONDS = 5
 
 # 清理路径固定，不拼接请求参数。
 SWITCH_CLEANUP = r"""
@@ -1402,7 +1162,16 @@ for dir in pcdn_index_data storage{1..10}_hdd; do
     [[ -d "/pcdn_data_hdd/$dir" ]] || continue
     find "/pcdn_data_hdd/$dir" -mindepth 1 -delete
 done
-systemctl stop kubelet
+# 仅在 kubelet 服务不存在时跳过，查询异常或停止失败时中止清理。
+kubelet_state=$(systemctl show kubelet.service -p LoadState)
+case "$kubelet_state" in
+    LoadState=not-found) ;;
+    LoadState=loaded) systemctl stop kubelet.service ;;
+    *)
+        echo "Unexpected kubelet service state: $kubelet_state" >&2
+        exit 1
+        ;;
+esac
 # 重试时上一次清理可能已停止 Docker，仅在明确停止时跳过守护进程命令。
 docker_state=$(systemctl show docker.service -p ActiveState)
 case "$docker_state" in
@@ -1486,32 +1255,54 @@ def is_public_binding(address):
     return True
 
 
+def parse_route_interfaces(line):
+    """提取路由记录中的全部出口，包含多路径路由的各个下一跳。"""
+    devices = set(re.findall(r"(?:^|\s)dev\s+([^\s\\]+)", line))
+    if not devices:
+        raise RuntimeError("无法识别路由出口，已停止业务操作")
+    return devices
+
+
 def collect_default_route_interfaces():
-    """读取 IPv4/IPv6 主表默认出口，包含备用和多路径路由，排除 VLAN 策略表。"""
+    """分别选取 IPv4、IPv6 主表中最低 Metric 的全部默认出口，缺省 Metric 为 0。"""
     names = set()
     for family in ("-4", "-6"):
         output = run_command(["ip", family, "-o", "route", "show", "table", "main",
                               "exact", "default"], error_label="读取默认路由")
+        best_metric = None
+        preferred = set()
         for line in (output or "").splitlines():
             if line.startswith(("blackhole ", "unreachable ", "prohibit ", "throw ")):
                 continue
-            devices = re.findall(r"(?:^|\s)dev\s+([^\s\\]+)", line)
-            if not devices:
-                raise RuntimeError("无法识别默认路由接口，已停止业务操作")
-            names.update(devices)
+            match = re.search(r"\bmetric\s+(\d+)", line)
+            metric = int(match.group(1)) if match else 0
+            if best_metric is None or metric < best_metric:
+                best_metric = metric
+                preferred.clear()
+            if metric == best_metric:
+                preferred.update(parse_route_interfaces(line))
+        names.update(preferred)
     return names
 
 
-def ensure_business_route_safe(name, confirmed, defaults=None):
-    """仅允许已单独确认风险的接口修改默认出口。"""
-    if defaults is None:
-        defaults = collect_default_route_interfaces()
-    if name in defaults and name not in confirmed:
-        raise ValueError("所选接口为默认路由，请重新选择并确认断网风险")
+def collect_protected_interfaces(local_ip, peer_ip):
+    """合并首选默认出口和按 WebSocket 实际源、目的地址查询的管理出口。"""
+    protected = collect_default_route_interfaces()
+    family = "-6" if ":" in peer_ip else "-4"
+    route = run_command(["ip", family, "-o", "route", "get", peer_ip, "from", local_ip],
+                        error_label="查询 WebSocket 管理出口")
+    protected.update(parse_route_interfaces(route or ""))
+    return protected
 
 
-def collect_business_interfaces():
-    """按接口保留首个有效公网 IPv4、IPv6，并标记默认出口。"""
+def ensure_business_route_safe(name, confirmed, protected):
+    """仅允许已确认断网风险的接口修改首选默认出口或管理出口。"""
+    if name in protected and name not in confirmed:
+        raise ValueError("所选接口为默认路由或管理出口，请重新选择并确认断网风险")
+
+
+def collect_business_interfaces(read_protected):
+    """按接口保留首个有效公网 IPv4、IPv6，复用默认路由标记保护管理出口。"""
     output = run_command(["ip", "-o", "addr", "show", "scope", "global"],
                          error_label="读取本机网络地址")
     addresses = {}
@@ -1526,14 +1317,16 @@ def collect_business_interfaces():
             name = fields[1].split("@")[0]
             key = "publicIpv4" if fields[2] == "inet" else "publicIpv6"
             addresses.setdefault(name, {}).setdefault(key, address)
-    defaults = collect_default_route_interfaces()
-    return [dict(item, isDefaultRoute=item["name"] in defaults, **addresses[item["name"]])
+    protected = read_protected()
+    return [dict(item, isDefaultRoute=item["name"] in protected, **addresses[item["name"]])
             for item in collect_base_network_interfaces() if item["name"] in addresses]
 
 
-def validate_business_interfaces(interfaces, confirmed):
-    """清理前重新核对接口快照和默认路由，按选择顺序返回可操作的接口名。"""
-    snapshot = collect_business_interfaces()
+def validate_business_interfaces(interfaces, read_protected):
+    """核对接口快照和受保护出口，返回有序接口名及已确认风险的接口集合。"""
+    confirmed = set(item["name"] for item in interfaces
+                    if item.get("defaultRouteConfirmed") is True)
+    snapshot = collect_business_interfaces(read_protected)
     current = dict((item["name"], item["macAddress"]) for item in snapshot)
     defaults = set(item["name"] for item in snapshot if item["isDefaultRoute"])
     names = []
@@ -1546,7 +1339,7 @@ def validate_business_interfaces(interfaces, confirmed):
         names.append(name)
     if not names:
         raise ValueError("请选择网络接口")
-    return names
+    return names, confirmed
 
 
 def generate_business_mac():
@@ -1557,23 +1350,42 @@ def generate_business_mac():
     return ":".join("%02x" % octet for octet in octets)
 
 
-def prepare_business_acceptance():
-    """采集接口与 SSH 端口，预生成地址并声明支持接入后的 company 校验。"""
-    interfaces = collect_business_interfaces()
+def prepare_business_acceptance(read_protected):
+    """采集带出口保护标记的接口与 SSH 端口，预生成验收 MAC。"""
+    interfaces = collect_business_interfaces(read_protected)
     for item in interfaces:
         item["plannedMac"] = generate_business_mac()
     return {"networkInterfaces": interfaces, "sshPort": read_ssh_port(),
             "supportsCompanyCheck": True}
 
 
-def change_business_mac(name, confirmed, mac):
-    """复核默认路由，在线设置指定 MAC 并校验实际地址。"""
-    ensure_business_route_safe(name, confirmed)
+def change_business_mac(name, confirmed, mac, read_protected):
+    """每次改址前重新查询首选默认出口和管理出口，改址后回读校验。"""
+    ensure_business_route_safe(name, confirmed, read_protected())
     run_command(["ip", "link", "set", "dev", name, "address", mac],
                 error_label="在线修改 MAC")
     if read_network_interface_mac(name) != mac:
         raise RuntimeError("网卡 MAC 校验失败")
     return mac
+
+
+def change_business_macs(interfaces, read_protected):
+    """独立在线换 MAC，遇错停止并返回已回读确认的接口和新地址。"""
+    names, confirmed = validate_business_interfaces(interfaces, read_protected)
+    used = set(collect_network_interface_mac_addresses())
+    changes = []
+    for name in names:
+        mac = generate_business_mac()
+        while mac in used:
+            mac = generate_business_mac()
+        used.add(mac)
+        try:
+            change_business_mac(name, confirmed, mac, read_protected)
+        except Exception as exc:
+            return {"macChanges": changes, "error": u"%s 改址未确认：%s" % (
+                name, exception_text(exc))}
+        changes.append({"name": name, "macAddress": mac})
+    return {"macChanges": changes}
 
 
 def write_business_config(names, macs):
@@ -1615,10 +1427,52 @@ def format_join_error(code, stdout, stderr):
     return u"\n".join(parts)
 
 
-def join_business(message, results=None):
-    """清理前核对验收 MAC，按接口顺序改址并写入配置，接入后校验最终 company 配置。"""
+def wait_for_business_network(check_websocket, needs_download=True):
+    """确认管理连接双向可用，仅需下载时检查安装包服务器。"""
+    clock = getattr(time, "monotonic", time.time)
+    deadline = clock() + INSTALLER_NETWORK_WAIT_SECONDS
+    detail = u"未收到 WebSocket 心跳响应"
+    while clock() < deadline:
+        started = clock()
+        timeout = int(min(NETWORK_PROBE_INTERVAL_SECONDS, deadline - started))
+        if timeout < 1:
+            break
+        try:
+            if needs_download:
+                run_command(["curl", "-sSI", "--max-time", str(timeout), "-o", "/dev/null",
+                             INSTALLER_URL], error_label="检查下载服务器连接")
+        except RuntimeError as exc:
+            detail = exception_text(exc)
+        else:
+            remaining = deadline - clock()
+            if remaining > 0 and check_websocket(min(NETWORK_PROBE_INTERVAL_SECONDS, remaining)):
+                return
+            detail = u"未收到 WebSocket 心跳响应"
+        logger.warning(u"等待网络通信恢复：%s", detail)
+        delay = min(deadline, started + NETWORK_PROBE_INTERVAL_SECONDS) - clock()
+        if delay > 0:
+            time.sleep(delay)
+    raise RuntimeError(u"等待网络通信恢复超时（%s 秒）：%s" %
+                       (INSTALLER_NETWORK_WAIT_SECONDS, detail))
+
+
+def download_installer(archive):
+    """下载成功后原子改名，避免下次接入误用中断下载留下的残包。"""
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(archive), delete=False) as temp:
+        path = temp.name
+    try:
+        run_command(["curl", "-fsSL", "--retry", "3", "--max-time", "300",
+                     "-o", path, INSTALLER_URL], error_label="下载安装包")
+        os.rename(path, archive)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def join_business(message, read_protected, results, check_websocket):
+    """按验收 MAC 改址，确认网络恢复后优先复用本地安装包接入业务。"""
     def report(stage):
-        """通过会话结果队列上报当前阶段，由主线程串行发送。"""
+        """通过任务结果队列上报当前阶段，由主线程串行发送。"""
         if results is not None:
             results.put({"type": "command_progress", "requestId": message.get("requestId"),
                          "stage": stage})
@@ -1629,9 +1483,7 @@ def join_business(message, results=None):
     if mode not in ("join", "switch") or not token:
         raise ValueError("业务模式或类型无效")
     interfaces = message["interfaces"]
-    confirmed = set(item["name"] for item in interfaces
-                    if item.get("defaultRouteConfirmed") is True)
-    names = validate_business_interfaces(interfaces, confirmed)
+    names, confirmed = validate_business_interfaces(interfaces, read_protected)
     if message.get("command") == "join_business_accepted":
         macs = [item["plannedMac"] for item in interfaces]
         if (len(set(macs)) != len(names)
@@ -1644,14 +1496,23 @@ def join_business(message, results=None):
         report("cleanup")
         run_command(["bash", "-c", SWITCH_CLEANUP], error_label="清理旧业务")
     report("mac")
+    verified = []
     for name, mac in zip(names, macs):
-        change_business_mac(name, confirmed, mac)
+        try:
+            change_business_mac(name, confirmed, mac, read_protected)
+        except Exception as exc:
+            detail = u"%s 改址未确认：%s" % (name, exception_text(exc))
+            if verified:
+                detail += u"。已确认修改：" + u"、".join(verified)
+            raise RuntimeError(detail)
+        verified.append(u"%s (%s)" % (name, mac))
     report("config")
     write_business_config(names, macs)
-    report("download")
     archive = "/root/" + INSTALLER_NAME
-    run_command(["curl", "-fsSL", "--retry", "3", "--max-time", "180",
-                 "-o", archive, INSTALLER_URL], error_label="下载安装包")
+    wait_for_business_network(check_websocket, needs_download=not os.path.isfile(archive))
+    if not os.path.isfile(archive):
+        report("download")
+        download_installer(archive)
     report("extract")
     run_command(["tar", "-zxvf", archive, "-C", "/root"], error_label="解压安装包")
     report("join")
@@ -1678,8 +1539,8 @@ def exception_text(exc):
         return fallback if isinstance(fallback, TEXT_TYPE) else fallback.decode("utf-8", "replace")
 
 
-def build_command_response(command_message, results=None):
-    """构造最终指令响应，业务进度通过可选会话队列单独发送。"""
+def build_command_response(command_message, read_protected, results, check_websocket):
+    """分发设备指令，改址沿用原会话出口保护，接入时检查当前管理连接。"""
     request_id = command_message.get("requestId")
     command = command_message.get("command")
     response = {
@@ -1703,11 +1564,13 @@ def build_command_response(command_message, results=None):
         elif command == "disable_upload_limit":
             response["data"] = execute_upload_limit_command(False)
         elif command == "collect_business_interfaces":
-            response["data"] = {"networkInterfaces": collect_business_interfaces()}
+            response["data"] = {"networkInterfaces": collect_business_interfaces(read_protected)}
         elif command == "prepare_business_acceptance":
-            response["data"] = prepare_business_acceptance()
+            response["data"] = prepare_business_acceptance(read_protected)
+        elif command == "change_business_macs":
+            response["data"] = change_business_macs(command_message["interfaces"], read_protected)
         elif command in ("join_business", "join_business_protected", "join_business_accepted"):
-            response["data"] = join_business(command_message, results)
+            response["data"] = join_business(command_message, read_protected, results, check_websocket)
         elif command == "bandwidth_test":
             response["data"] = execute_bandwidth_test(
                 command_message.get("serverIp"),
@@ -1727,12 +1590,7 @@ class TerminalSession(object):
     """设备端交互终端会话。"""
 
     def __init__(self, terminal_id, cols, rows):
-        """初始化终端会话对象。
-
-        功能：保存终端会话标识、初始尺寸和子进程信息。
-        参数：terminal_id 为后端分配的终端会话标识；cols 和 rows 为终端列数和行数。
-        返回值：None。
-        """
+        """保存终端会话标识和初始行列数，初始化子进程状态。"""
         self.terminal_id = terminal_id
         self.cols = cols
         self.rows = rows
@@ -1740,12 +1598,7 @@ class TerminalSession(object):
         self.fd = None
 
     def start(self):
-        """启动本机 pty shell。
-
-        功能：创建伪终端并在子进程中启动当前 SHELL 或 /bin/bash。
-        参数：无。
-        返回值：None。
-        """
+        """创建伪终端并启动 SHELL 指定的程序，默认使用 /bin/bash。"""
         import pty
 
         pid, fd = pty.fork()
@@ -1758,12 +1611,7 @@ class TerminalSession(object):
         self.resize(self.cols, self.rows)
 
     def resize(self, cols, rows):
-        """调整 pty 窗口尺寸。
-
-        功能：通过 TIOCSWINSZ 修改当前终端会话的行列数。
-        参数：cols 为列数；rows 为行数。
-        返回值：None。
-        """
+        """调整伪终端的列数和行数。"""
         if self.fd is None:
             return
         try:
@@ -1776,12 +1624,7 @@ class TerminalSession(object):
             logger.warning("failed to resize terminal session %s", self.terminal_id)
 
     def write(self, data):
-        """写入终端输入。
-
-        功能：把浏览器输入内容写入当前 pty。
-        参数：data 为待写入的文本。
-        返回值：None。
-        """
+        """将浏览器输入的文本写入伪终端。"""
         if self.fd is None:
             return
         if isinstance(data, TEXT_TYPE):
@@ -1789,12 +1632,7 @@ class TerminalSession(object):
         os.write(self.fd, data)
 
     def read(self):
-        """读取终端输出。
-
-        功能：从当前 pty 读取一段输出并解码为文本。
-        参数：无。
-        返回值：str，终端输出文本。
-        """
+        """读取一段伪终端输出并解码为文本。"""
         if self.fd is None:
             return ""
         data = os.read(self.fd, TERMINAL_OUTPUT_CHUNK_SIZE)
@@ -1803,12 +1641,7 @@ class TerminalSession(object):
         return data.decode("utf-8", "ignore")
 
     def close(self):
-        """关闭终端会话。
-
-        功能：关闭 pty fd 并终止对应 shell 子进程。
-        参数：无。
-        返回值：None。
-        """
+        """关闭伪终端并终止 shell 子进程。"""
         if self.fd is not None:
             try:
                 os.close(self.fd)
@@ -1824,12 +1657,7 @@ class TerminalSession(object):
 
 
 def parse_terminal_size(value, default_value):
-    """解析终端尺寸。
-
-    功能：将后端传入的行列值转换为正整数，非法时使用默认值。
-    参数：value 为待解析尺寸；default_value 为默认尺寸。
-    返回值：int，解析后的终端尺寸。
-    """
+    """将终端行数或列数解析为正整数，无效时使用默认值。"""
     try:
         numeric_value = int(value)
     except (TypeError, ValueError):
@@ -1840,24 +1668,14 @@ def parse_terminal_size(value, default_value):
 
 
 def build_terminal_message(message_type, terminal_id, **kwargs):
-    """构造终端上报消息。
-
-    功能：按后端终端协议构造统一 JSON 消息字典。
-    参数：message_type 为消息类型；terminal_id 为终端会话标识；kwargs 为附加字段。
-    返回值：dict，可直接通过 WebSocket 上报的消息。
-    """
+    """根据消息类型、终端标识和附加字段构造上报消息。"""
     payload = {"type": message_type, "terminalId": terminal_id}
     payload.update(kwargs)
     return payload
 
 
 def handle_terminal_message(sock, payload, terminal_sessions):
-    """处理后端下发的终端控制消息。
-
-    功能：根据 terminal_start/input/resize/close 操作本机 pty 会话并上报结果。
-    参数：sock 为设备 WebSocket socket；payload 为后端消息；terminal_sessions 为会话字典。
-    返回值：None。
-    """
+    """处理终端启动、输入、尺寸调整和关闭指令，并上报结果。"""
     message_type = payload.get("type")
     terminal_id = payload.get("terminalId")
     if not isinstance(terminal_id, TEXT_TYPE) or not terminal_id:
@@ -1902,11 +1720,7 @@ def handle_terminal_message(sock, payload, terminal_sessions):
 
 
 def flush_terminal_outputs(sock, terminal_sessions, fd_to_session, readable_fds):
-    """上报就绪终端输出。
-
-    参数：sock 为连接，terminal_sessions 为会话表，fd_to_session 为 fd 映射，readable_fds 为就绪列表。
-    返回值：None。
-    """
+    """读取并上报就绪终端的输出。"""
     for fd in readable_fds:
         session = fd_to_session.get(fd)
         if session is None:
@@ -1933,32 +1747,77 @@ def flush_terminal_outputs(sock, terminal_sessions, fd_to_session, readable_fds)
         )
 
 
+class BusinessReport(object):
+    """跨连接保留单个任务的阶段和结果，只有通信线程操作重放记录。"""
+
+    def __init__(self, request_id):
+        """为工作线程提供独立队列，首条消息标识可恢复的原任务。"""
+        self.results = Queue()
+        self.history = [{"type": "business_resume", "requestId": request_id}]
+        self.sent = 0
+        self.expires = None
+
+    def flush(self, sock):
+        """按序发送阶段，最终结果保留至收到 ACK 或超过缓存期限。"""
+        while True:
+            try:
+                message = self.results.get_nowait()
+            except Empty:
+                break
+            if message["type"] == "command_result":
+                message["ackRequired"] = True
+                self.expires = time.time() + 1800
+            else:
+                message["sequence"] = len(self.history)
+            self.history.append(message)
+        while self.sent < len(self.history):
+            send_json_message(sock, self.history[self.sent])
+            self.sent += 1
+
+
 class CommandWorker(object):
     """跨重连复用的串行命令 worker，避免耗时命令阻塞 socket。"""
 
     def __init__(self):
-        """启动后台 worker。
-
-        参数：无。
-        返回值：None。
-        """
+        """初始化任务队列并启动后台线程。"""
         self.jobs = Queue()
+        self.reports = {}
+        self.network_probe = None
         thread = threading.Thread(target=self.run)
         thread.daemon = True
         thread.start()
 
-    def run(self):
-        """顺序执行有效会话的任务，隔离单次响应构造异常并继续处理后续命令。
+    def check_websocket(self, timeout):
+        """串行工作线程发起一次探测，由当前通信线程发送 Ping 并确认对应 Pong。"""
+        received = threading.Event()
+        self.network_probe = (os.urandom(16), received)
+        try:
+            return received.wait(timeout)
+        finally:
+            self.network_probe = None
 
-        参数：无。
-        返回值：None，持续运行。
-        """
+    def submit(self, payload, results, active, read_protected):
+        """按后端协商结果分配业务缓存，返回是否需要当前会话跟踪普通命令。"""
+        if payload.get("resumable") is True and payload.get("command") in (
+                "change_business_macs", "join_business_accepted"):
+            request_id = payload["requestId"]
+            if request_id not in self.reports:
+                report = BusinessReport(request_id)
+                self.reports[request_id] = report
+                self.jobs.put((payload, report.results, None, read_protected))
+            return False
+        self.jobs.put((payload, results, active, read_protected))
+        return True
+
+    def run(self):
+        """普通命令绑定会话，业务命令保留结果，改址仍受原会话出口检查约束。"""
         while True:
-            payload, results, active = self.jobs.get()
+            payload, results, active, read_protected = self.jobs.get()
             try:
-                if active.is_set():
+                if active is None or active.is_set():
                     try:
-                        response = build_command_response(payload, results)
+                        response = build_command_response(
+                            payload, read_protected, results, self.check_websocket)
                     except Exception:
                         logger.exception("Failed to build command response")
                         response = {
@@ -1968,18 +1827,14 @@ class CommandWorker(object):
                             "error": u"设备代理生成响应失败，请检查服务日志",
                             "data": {},
                         }
-                    if active.is_set():
+                    if active is None or active.is_set():
                         results.put(response)
             finally:
                 self.jobs.task_done()
 
 
 def handle_websocket_session(websocket_url, timeout_seconds, command_worker):
-    """转发会话进度和结果，仅在收到最终结果时减少待处理任务数。
-
-    参数：websocket_url、timeout_seconds 为连接配置，command_worker 为共享 worker。
-    返回值：None。
-    """
+    """记录 WebSocket 连接两端地址，分发命令并转发进度和结果。"""
     scheme, host, port, path = parse_websocket_url(websocket_url)
     sock = create_socket_connection(scheme, host, port, timeout_seconds)
     terminal_sessions = {}
@@ -1989,7 +1844,20 @@ def handle_websocket_session(websocket_url, timeout_seconds, command_worker):
     pending_commands = 0
     try:
         reader = WebSocketReader(perform_websocket_handshake(sock, host, port, path))
+        local_ip = sock.getsockname()[0]
+        peer_ip = sock.getpeername()[0]
+
+        def read_protected():
+            """按本次连接实时查询出口，连接失效时禁止沿用旧会话改址。"""
+            protected = collect_protected_interfaces(local_ip, peer_ip)
+            if not active.is_set():
+                raise RuntimeError("WebSocket 管理连接已断开，请重新确认网络接口")
+            return protected
+
         logger.info("websocket connected")
+        reports = command_worker.reports
+        for report in reports.values():
+            report.sent = 0
         last_received = time.time()
         while True:
             for message in reader.receive(sock):
@@ -1998,8 +1866,12 @@ def handle_websocket_session(websocket_url, timeout_seconds, command_worker):
                     return
                 payload = json.loads(message)
                 if payload.get("type") == "command":
-                    command_worker.jobs.put((payload, results, active))
-                    pending_commands += 1
+                    if command_worker.submit(payload, results, active, read_protected):
+                        pending_commands += 1
+                elif payload.get("type") == "command_ack":
+                    request_id = payload.get("requestId")
+                    if request_id in reports and reports[request_id].expires:
+                        del reports[request_id]
                 elif payload.get("type") in (
                     "terminal_start", "terminal_input", "terminal_resize", "terminal_close"
                 ):
@@ -2012,12 +1884,22 @@ def handle_websocket_session(websocket_url, timeout_seconds, command_worker):
                 if response.get("type") == "command_result":
                     pending_commands -= 1
                 send_json_message(sock, response)
+            for request_id, report in list(reports.items()):
+                if report.expires and time.time() >= report.expires:
+                    del reports[request_id]
+                else:
+                    report.flush(sock)
+            probe = command_worker.network_probe
+            if probe is not reader.network_probe:
+                reader.network_probe = probe
+                if probe:
+                    send_websocket_frame(sock, OPCODE_PING, probe[0])
             fd_to_session = {
                 session.fd: session for session in terminal_sessions.values()
                 if session.fd is not None
             }
             wait_seconds = max(0, timeout_seconds - (time.time() - last_received))
-            if pending_commands:
+            if pending_commands or any(not report.expires for report in reports.values()):
                 wait_seconds = min(wait_seconds, 0.1)
             tls_pending = isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
             readable, _writable, _errors = select.select(
@@ -2045,12 +1927,7 @@ def handle_websocket_session(websocket_url, timeout_seconds, command_worker):
 
 
 def parse_args(argv):
-    """解析命令行参数。
-
-    功能：读取后端地址、重连间隔和 socket 超时配置。
-    参数：argv 为不包含脚本名的命令行参数列表。
-    返回值：argparse.Namespace，包含解析后的脚本运行配置。
-    """
+    """解析不含脚本名的命令行参数，返回运行配置。"""
     parser = argparse.ArgumentParser(
         description="CentOS7 device WebSocket agent for pcdn-tx backend."
     )
@@ -2077,12 +1954,7 @@ def parse_args(argv):
 
 
 def main(argv):
-    """脚本入口函数。
-
-    功能：生成设备标识，按部署参数执行一次性供应商绑定或循环建立 WebSocket 连接。
-    参数：argv 为不包含脚本名的命令行参数列表。
-    返回值：int，进程退出码。
-    """
+    """生成设备标识，执行一次性供应商绑定或循环连接 WebSocket，返回进程退出码。"""
     args = parse_args(argv)
     try:
         machine_id = read_machine_id()

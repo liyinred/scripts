@@ -2,15 +2,14 @@
 # -*- coding: utf-8 -*-
 # Author: wenhao
 """
-CentOS 7 设备 WebSocket 代理（兼容 Python 2.7）。
+设备 WebSocket 代理（兼容 Python 2.7 与 CentOS 7）。
 
 功能模块
-1. 设备身份：生成稳定的设备标识，支持绑定供应商。
-2. 连接与指令：维护心跳、断线重连，串行执行指令并上报进度和结果。
-3. 信息采集：读取系统、硬件、网络接口及验收所需的 SSH 端口信息。
-4. 带宽管理：设置或解除定时上行限速，执行 iperf3 压测。
-5. 业务管理：接入或切换业务，支持独立在线换 MAC，改址前复核默认路由和管理出口。
-6. 远程终端：通过 PTY 提供交互式 Shell。
+1. 设备连接：生成设备标识、绑定供应商、维护心跳并执行指令，重连后补报业务进度和结果。
+2. 信息采集：读取系统、硬件、网络接口及 SSH 端口信息。
+3. 带宽管理：设置或解除定时上行限速，执行 iperf3 压测。
+4. 业务管理：支持业务接入、切换、下线及在线修改并持久化 MAC 地址。
+5. 远程终端：通过 PTY 提供交互式 Shell，支持调整终端尺寸。
 """
 
 from __future__ import print_function
@@ -292,12 +291,8 @@ def parse_tcp_port(port_text):
 
 def read_ssh_port():
     """通过 ss 和 SSH_CONNECTION 获取 SSH 本地端口，失败时默认使用 22。"""
-    current_port = parse_tcp_port(
-        run_command(["/bin/sh", "-c", SSH_CONNECTION_PORT_COMMAND])
-    )
-    if current_port is not None:
-        return current_port
-    return 22
+    output = run_command(["/bin/sh", "-c", SSH_CONNECTION_PORT_COMMAND])
+    return parse_tcp_port(output) or 22
 
 
 def normalize_device_id(device_id):
@@ -324,94 +319,57 @@ def generate_device_id(machine_id):
     return normalize_device_id(device_id)
 
 
-def parse_lscpu_fields(output):
-    """将 lscpu 输出解析为字段字典，字段名统一转为小写。"""
-    fields = {}
-    for line in (output or "").splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        normalized_key = key.strip().lower()
-        if normalized_key:
-            fields[normalized_key] = value.strip()
-    return fields
-
-
-def parse_os_release_fields(content):
-    """解析 /etc/os-release 字段。"""
-    fields = {}
-    if not content:
-        return fields
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        fields[key.strip()] = value.strip().strip('"').strip("'")
-    return fields
-
-
-def build_os_image_version_from_os_release(fields):
-    """根据 os-release 字段组成镜像版本内容。"""
-    name = fields.get("NAME", "").strip()
-    version_id = fields.get("VERSION_ID", "").strip()
-    os_image_version = " ".join(part for part in (name, version_id) if part)
-    return os_image_version or "Linux"
+def iter_fields(content, separator=":"):
+    """逐行按首个分隔符提取非空字段名和值，保留原始顺序。"""
+    for line in (content or "").splitlines():
+        key, delimiter, value = line.partition(separator)
+        if delimiter and key.strip():
+            yield key.strip(), value.strip()
 
 
 def read_os_image_version():
-    """读取 /etc/os-release 并组成系统镜像版本。"""
-    os_release = read_text_file("/etc/os-release")
-    return build_os_image_version_from_os_release(parse_os_release_fields(os_release))
+    """组合 os-release 的系统名和版本号，缺失时返回 Linux。"""
+    fields = {key: value.strip('"').strip("'").strip()
+              for key, value in iter_fields(read_text_file("/etc/os-release"), "=")
+              if key in ("NAME", "VERSION_ID")}
+    return " ".join(fields.get(key, "") for key in ("NAME", "VERSION_ID")).strip() or "Linux"
 
 
-def read_memory_info_kb():
-    """从 /proc/meminfo 读取以 kB 为单位的内存指标，失败时返回空字典。"""
-    content = read_text_file("/proc/meminfo")
-    if not content:
-        return {}
-    memory_info = {}
-    for line in content.splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        parts = value.split()
-        if not parts:
-            continue
+def collect_memory_info():
+    """返回总内存和已用字节数，旧内核缺少 MemAvailable 时估算可用内存。"""
+    memory = {}
+    for key, value in iter_fields(read_text_file("/proc/meminfo")):
         try:
-            memory_info[key.strip()] = int(parts[0])
-        except ValueError:
+            memory[key] = int(value.split()[0])
+        except (IndexError, ValueError):
             continue
-    return memory_info
+    total = memory.get("MemTotal")
+    available = memory.get("MemAvailable")
+    if available is None and "MemFree" in memory:
+        available = memory["MemFree"] + memory.get("Buffers", 0) + memory.get("Cached", 0)
+    used = None
+    if total is not None and available is not None:
+        used = max(0, total - available) * 1024
+    return {"totalMemory": None if total is None else total * 1024, "usedMemory": used}
 
 
-def read_total_memory_bytes(memory_info):
-    """将 MemTotal 转为字节数，缺失时返回 None。"""
-    total_memory_kb = memory_info.get("MemTotal")
-    if total_memory_kb is None:
-        return None
-    return total_memory_kb * 1024
-
-
-def read_used_memory_bytes(memory_info):
-    """返回已用内存字节数，无法计算时返回 None。
-
-    从 MemTotal 中扣除 MemAvailable，后者缺失时用 MemFree、Buffers 和 Cached 之和估算。"""
-    total_memory_kb = memory_info.get("MemTotal")
-    if total_memory_kb is None:
-        return None
-    available_memory_kb = memory_info.get("MemAvailable")
-    if available_memory_kb is None:
-        free_memory_kb = memory_info.get("MemFree")
-        buffers_kb = memory_info.get("Buffers", 0)
-        cached_kb = memory_info.get("Cached", 0)
-        if free_memory_kb is None:
-            return None
-        available_memory_kb = free_memory_kb + buffers_kb + cached_kb
-    used_memory_kb = total_memory_kb - available_memory_kb
-    if used_memory_kb < 0:
-        used_memory_kb = 0
-    return used_memory_kb * 1024
+def collect_cpu_info():
+    """读取 CPU 架构、线程和物理核心数，拓扑缺失时用线程数代替核心数。"""
+    output = run_command(["/bin/sh", "-c", "LC_ALL=C lscpu"])
+    fields = {key.lower(): value for key, value in iter_fields(output)}
+    arch = fields.get("architecture", "").lower() or None
+    aliases = {
+        "x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm", "armv6l": "arm",
+        "i386": "386", "i486": "386", "i586": "386", "i686": "386",
+    }
+    threads = parse_nonnegative_int(fields.get("cpu(s)")) or None
+    sockets = parse_nonnegative_int(fields.get("socket(s)"))
+    cores = parse_nonnegative_int(fields.get("core(s) per socket"))
+    return {
+        "cpuArchitecture": aliases.get(arch, arch),
+        "cpuThreads": threads,
+        "cpuCores": sockets * cores if sockets and cores else threads,
+    }
 
 
 def is_physical_block_device(device_name):
@@ -419,114 +377,26 @@ def is_physical_block_device(device_name):
     return bool(PHYSICAL_BLOCK_DEVICE_PATTERN.match(device_name or ""))
 
 
-def parse_lsblk_pairs(line):
-    """将 lsblk -P 的单行输出解析为字段字典。"""
-    pairs = {}
-    for key, value in re.findall(r'([A-Z]+)="([^"]*)"', line or ""):
-        pairs[key] = value
-    return pairs
-
-
-def get_partition_parent_device_name(device_name):
-    """根据分区名推导父磁盘名，无法识别时返回 None。"""
-    if not device_name:
-        return None
-    nvme_match = re.match(r"^(nvme\d+n\d+)p\d+$", device_name)
-    if nvme_match:
-        return nvme_match.group(1)
-    disk_match = re.match(r"^((?:sd|hd|vd|xvd)[a-z]+)\d+$", device_name)
-    if disk_match:
-        return disk_match.group(1)
-    return None
+def disk_parent_name(fields):
+    """返回磁盘或分区对应的物理盘名，忽略逻辑卷等其他设备。"""
+    name = fields.get("NAME", "")
+    if fields.get("TYPE") == "disk":
+        return name if is_physical_block_device(name) else None
+    match = re.match(r"^(?:(nvme\d+n\d+)p|((?:sd|hd|vd|xvd)[a-z]+))\d+$", name)
+    return (match.group(1) or match.group(2)) if match else None
 
 
 def parse_lsblk_disk_kinds(output):
-    """按 lsblk 的 ROTA 值将物理磁盘名映射到 ssd（0）或 hdd（1）。"""
-    disk_kinds = {}
+    """根据 lsblk 的 ROTA 值识别物理磁盘类型。"""
+    kinds = {}
     for line in (output or "").splitlines():
-        columns = line.split()
-        if len(columns) != 3:
+        parts = line.split()
+        if len(parts) != 3:
             continue
-        device_name, device_type, rotational = columns
-        if device_type != "disk" or not is_physical_block_device(device_name):
-            continue
-        if rotational == "0":
-            disk_kinds[device_name] = "ssd"
-        elif rotational == "1":
-            disk_kinds[device_name] = "hdd"
-    return disk_kinds
-
-
-def parse_lsblk_disk_info(
-    rows,
-    disk_kinds,
-    disk_used_bytes_overrides=None,
-):
-    """按 disk_kinds 汇总 lsblk 记录中的 SSD/HDD 容量和数量，并生成 diskDetails。
-
-    disk_used_bytes_overrides 可按磁盘名覆盖占用字节数，健康状态默认为 UNKNOWN。"""
-    ssd_total_disk = 0
-    hdd_total_disk = 0
-    ssd_count = 0
-    hdd_count = 0
-    disk_rows = []
-    disk_used_bytes = {}
-    for fields in rows:
-        device_name = fields.get("NAME")
-        device_type = fields.get("TYPE")
-        if device_type == "disk":
-            disk_rows.append(fields)
-            disk_used_bytes[device_name] = parse_nonnegative_int(
-                fields.get("FSUSED")
-            )
-            continue
-        parent_device_name = get_partition_parent_device_name(device_name)
-        partition_used_bytes = parse_nonnegative_int(fields.get("FSUSED"))
-        if parent_device_name and partition_used_bytes is not None:
-            current_used_bytes = disk_used_bytes.get(parent_device_name) or 0
-            disk_used_bytes[parent_device_name] = (
-                current_used_bytes + partition_used_bytes
-            )
-
-    for device_name, used_bytes in (disk_used_bytes_overrides or {}).items():
-        disk_used_bytes[device_name] = used_bytes
-
-    disk_details = []
-    for fields in disk_rows:
-        device_name = fields.get("NAME")
-        if not is_physical_block_device(device_name):
-            continue
-        try:
-            device_size = int(fields.get("SIZE", ""))
-        except ValueError:
-            continue
-        disk_kind = disk_kinds.get(device_name)
-        if disk_kind == "ssd":
-            ssd_count += 1
-            ssd_total_disk += device_size
-        elif disk_kind == "hdd":
-            hdd_count += 1
-            hdd_total_disk += device_size
-        else:
-            continue
-        disk_details.append(
-            {
-                "name": device_name,
-                "type": disk_kind.upper(),
-                "usedBytes": min(disk_used_bytes.get(device_name) or 0, device_size),
-                "totalBytes": device_size,
-                "health": "UNKNOWN",
-                "readIops": None,
-                "writeIops": None,
-            }
-        )
-    return {
-        "ssdTotalDisk": ssd_total_disk,
-        "hddTotalDisk": hdd_total_disk,
-        "ssdCount": ssd_count,
-        "hddCount": hdd_count,
-        "diskDetails": disk_details,
-    }
+        name, kind, rota = parts
+        if kind == "disk" and is_physical_block_device(name) and rota in ("0", "1"):
+            kinds[name] = "ssd" if rota == "0" else "hdd"
+    return kinds
 
 
 def parse_nonnegative_int(value):
@@ -550,46 +420,23 @@ def parse_nonnegative_float(value):
 
 
 def parse_iostat_disk_iops(output):
-    """从 iostat 最后一次采样的 r/s 和 w/s 列提取各物理磁盘的读写 IOPS。"""
-    read_iops_index = None
-    write_iops_index = None
-    current_sample = {}
+    """按列名读取最后一轮 iostat 采样，忽略缺失或无效的读写 IOPS。"""
+    sample = {}
+    columns = []
     for line in (output or "").splitlines():
-        columns = line.split()
-        if not columns:
+        parts = line.split()
+        if not parts:
             continue
-        if columns[0].rstrip(":") == "Device":
-            try:
-                read_iops_index = columns.index("r/s")
-                write_iops_index = columns.index("w/s")
-            except ValueError:
-                read_iops_index = None
-                write_iops_index = None
-            current_sample = {}
-            continue
-        if (
-            read_iops_index is None
-            or write_iops_index is None
-            or len(columns) <= max(read_iops_index, write_iops_index)
-        ):
-            continue
-        device_name = columns[0]
-        if not is_physical_block_device(device_name):
-            continue
-        read_iops = parse_nonnegative_float(columns[read_iops_index])
-        write_iops = parse_nonnegative_float(columns[write_iops_index])
-        if read_iops is not None and write_iops is not None:
-            current_sample[device_name] = {
-                "readIops": read_iops,
-                "writeIops": write_iops,
-            }
-    return current_sample
-
-
-def collect_disk_iops():
-    """取 iostat 间隔一秒的第二次采样，返回各磁盘的读写 IOPS，失败时返回空字典。"""
-    output = run_command(["/bin/sh", "-c", "LC_ALL=C iostat -dx 1 2"])
-    return parse_iostat_disk_iops(output)
+        if parts[0].rstrip(":") == "Device":
+            columns = parts
+            sample = {}
+        elif is_physical_block_device(parts[0]):
+            values = dict(zip(columns, parts))
+            read = parse_nonnegative_float(values.get("r/s"))
+            write = parse_nonnegative_float(values.get("w/s"))
+            if read is not None and write is not None:
+                sample[parts[0]] = {"readIops": read, "writeIops": write}
+    return sample
 
 
 def parse_smart_health(output):
@@ -610,159 +457,88 @@ def parse_ssd_health_percentage(output):
     return max(0, min(100, 100 - int(matched.group(1))))
 
 
-def parse_df_used_bytes(output):
-    """读取 df -B1 -P 末行的已用字节数，解析失败时返回 None。"""
-    lines = [line for line in (output or "").splitlines() if line.strip()]
-    if len(lines) < 2:
-        return None
-    columns = lines[-1].split()
-    if len(columns) < 6:
-        return None
-    return parse_nonnegative_int(columns[2])
-
-
 def collect_mountpoint_used_bytes(mountpoint):
-    """通过 df 获取挂载点的已用字节数，失败时返回 None。"""
+    """读取 df 末行的挂载点已用字节数，未挂载或解析失败时返回 None。"""
     if not (mountpoint or "").startswith("/"):
         return None
-    return parse_df_used_bytes(run_command(["df", "-B1", "-P", mountpoint]))
+    output = run_command(["df", "-B1", "-P", mountpoint])
+    lines = [line for line in (output or "").splitlines() if line.strip()]
+    columns = lines[-1].split() if len(lines) >= 2 else []
+    return parse_nonnegative_int(columns[2]) if len(columns) >= 6 else None
 
 
 def collect_disk_used_bytes(rows):
-    """按物理磁盘汇总 lsblk 所列挂载点的已用字节数。"""
-    disk_used_bytes = {}
+    """按物理盘汇总占用，整盘没有有效 df 结果时才采用 lsblk 的 FSUSED。"""
+    mounted = {}
+    fallback = {}
     for fields in rows:
-        device_name = fields.get("NAME")
+        name = disk_parent_name(fields)
+        if not name:
+            continue
+        used = parse_nonnegative_int(fields.get("FSUSED")) or 0
         if fields.get("TYPE") == "disk":
-            parent_device_name = device_name
+            fallback[name] = used
         else:
-            parent_device_name = get_partition_parent_device_name(device_name)
-        if not is_physical_block_device(parent_device_name):
-            continue
-        used_bytes = collect_mountpoint_used_bytes(fields.get("MOUNTPOINT"))
-        if used_bytes is None:
-            continue
-        disk_used_bytes[parent_device_name] = (
-            disk_used_bytes.get(parent_device_name, 0) + used_bytes
-        )
-    return disk_used_bytes
+            fallback[name] = fallback.get(name, 0) + used
+        measured = collect_mountpoint_used_bytes(fields.get("MOUNTPOINT"))
+        if measured is not None:
+            mounted[name] = mounted.get(name, 0) + measured
+    fallback.update(mounted)
+    return fallback
 
 
 def collect_disk_health(device_name, disk_type):
-    """SSD 优先返回剩余健康度百分比，其他情况返回 PASSED、FAILED 或 UNKNOWN。"""
+    """SSD 优先返回剩余健康度百分比，其他情况返回 SMART 状态。"""
+    path = "/dev/" + device_name
     if disk_type == "SSD":
-        output = run_command(
-            ["smartctl", "-a", "/dev/%s" % device_name],
-            allow_nonzero=True,
-        )
-        health_percentage = parse_ssd_health_percentage(output)
-        if health_percentage is not None:
-            return health_percentage
-    output = run_command(
-        ["smartctl", "-H", "/dev/%s" % device_name],
-        allow_nonzero=True,
-    )
-    return parse_smart_health(output)
+        output = run_command(["smartctl", "-a", path], allow_nonzero=True)
+        percentage = parse_ssd_health_percentage(output)
+        if percentage is not None:
+            return percentage
+    return parse_smart_health(run_command(["smartctl", "-H", path], allow_nonzero=True))
 
 
 def collect_disk_info():
-    """汇总 SSD/HDD 数量和容量，并采集各磁盘的容量、占用、读写 IOPS 和健康度。"""
-    disk_kind_output = run_command(
-        ["lsblk", "-dn", "-o", LSBLK_DISK_KIND_COLUMNS]
-    )
-    disk_kinds = parse_lsblk_disk_kinds(disk_kind_output)
-    lsblk_output = run_command(
-        ["lsblk", "-P", "-b", "-n", "-o", LSBLK_DISK_COLUMNS]
-    )
-    if not lsblk_output:
-        lsblk_output = run_command(
-            ["lsblk", "-P", "-b", "-n", "-o", LSBLK_COMPAT_DISK_COLUMNS]
-        )
-    if not disk_kind_output or not lsblk_output:
-        return {
-            "ssdTotalDisk": None,
-            "hddTotalDisk": None,
-            "ssdCount": None,
-            "hddCount": None,
-            "diskDetails": [],
-        }
-    rows = [parse_lsblk_pairs(line) for line in lsblk_output.splitlines()]
-    disk_info = parse_lsblk_disk_info(rows, disk_kinds, collect_disk_used_bytes(rows))
-    disk_iops = collect_disk_iops()
-    for disk_detail in disk_info["diskDetails"]:
-        current_disk_iops = disk_iops.get(disk_detail["name"], {})
-        disk_detail["readIops"] = current_disk_iops.get("readIops")
-        disk_detail["writeIops"] = current_disk_iops.get("writeIops")
-        disk_detail["health"] = collect_disk_health(
-            disk_detail["name"],
-            disk_detail["type"],
-        )
-    return disk_info
-
-
-def read_lscpu_fields():
-    """执行 lscpu 并返回字段字典，失败时返回空字典。"""
-    return parse_lscpu_fields(run_command(["/bin/sh", "-c", "LC_ALL=C lscpu"]))
-
-
-def read_lscpu_positive_int(fields, field_name):
-    """按小写字段名读取 lscpu 正整数值，缺失或无效时返回 None。"""
-    try:
-        value = int(fields.get(field_name, ""))
-    except (TypeError, ValueError):
-        return None
-    if value <= 0:
-        return None
-    return value
-
-
-def read_cpu_architecture(lscpu_fields):
-    """将 CPU 架构名规范为后端使用的名称，未知架构保留小写原名。"""
-    machine_arch = lscpu_fields.get("architecture")
-    if not machine_arch:
-        return None
-    normalized_arch = machine_arch.strip().lower()
-    arch_aliases = {
-        "x86_64": "amd64",
-        "amd64": "amd64",
-        "aarch64": "arm64",
-        "arm64": "arm64",
-        "i386": "386",
-        "i486": "386",
-        "i586": "386",
-        "i686": "386",
-        "armv7l": "arm",
-        "armv6l": "arm",
+    """汇总 SSD/HDD 数量、容量和明细，兼容不支持 FSUSED 的 lsblk。"""
+    kinds_output = run_command(["lsblk", "-dn", "-o", LSBLK_DISK_KIND_COLUMNS])
+    command = ["lsblk", "-P", "-b", "-n", "-o"]
+    output = run_command(command + [LSBLK_DISK_COLUMNS])
+    if not output:
+        output = run_command(command + [LSBLK_COMPAT_DISK_COLUMNS])
+    # 查询失败返回 None，查询成功但没有对应类型的磁盘时返回 0。
+    initial = 0 if kinds_output and output else None
+    info = {
+        "ssdTotalDisk": initial, "hddTotalDisk": initial,
+        "ssdCount": initial, "hddCount": initial, "diskDetails": [],
     }
-    return arch_aliases.get(normalized_arch, normalized_arch)
+    if initial is None:
+        return info
 
-
-def read_cpu_thread_count(lscpu_fields):
-    """从 lscpu 的 CPU(s) 字段读取线程数，无效时返回 None。"""
-    return read_lscpu_positive_int(lscpu_fields, "cpu(s)")
-
-
-def read_cpu_core_count(lscpu_fields):
-    """按插槽数和每插槽核心数计算物理核心数，拓扑信息不足时返回线程数。"""
-    socket_count = read_lscpu_positive_int(lscpu_fields, "socket(s)")
-    cores_per_socket = read_lscpu_positive_int(lscpu_fields, "core(s) per socket")
-    if socket_count is not None and cores_per_socket is not None:
-        return socket_count * cores_per_socket
-    return read_cpu_thread_count(lscpu_fields)
-
-
-def parse_proc_net_dev_interfaces(content):
-    """从 /proc/net/dev 内容解析网络接口名称。"""
-    interfaces = []
-    if not content:
-        return interfaces
-    for line in content.splitlines():
-        if ":" not in line:
+    kinds = parse_lsblk_disk_kinds(kinds_output)
+    rows = [dict(re.findall(r'([A-Z]+)="([^"]*)"', line)) for line in output.splitlines()]
+    used = collect_disk_used_bytes(rows)
+    iops = parse_iostat_disk_iops(run_command(["/bin/sh", "-c", "LC_ALL=C iostat -dx 1 2"]))
+    for fields in rows:
+        name = fields.get("NAME")
+        if fields.get("TYPE") != "disk" or name not in kinds:
             continue
-        interface_name = line.split(":", 1)[0].strip()
-        if interface_name:
-            interfaces.append(interface_name)
-    return interfaces
+        try:
+            size = int(fields.get("SIZE", ""))
+        except ValueError:
+            continue
+        kind = kinds[name]
+        info[kind + "Count"] += 1
+        info[kind + "TotalDisk"] += size
+        disk_type = kind.upper()
+        detail = {
+            "name": name, "type": disk_type, "totalBytes": size,
+            "usedBytes": min(used.get(name, 0), size),
+            "health": collect_disk_health(name, disk_type),
+            "readIops": None, "writeIops": None,
+        }
+        detail.update(iops.get(name, {}))
+        info["diskDetails"].append(detail)
+    return info
 
 
 def normalize_mac_address(mac_address):
@@ -784,7 +560,7 @@ def read_network_interface_mac(interface_name):
 def collect_base_network_interfaces():
     """按原始顺序返回有效接口的名称和 MAC 地址。"""
     interfaces = []
-    for name in parse_proc_net_dev_interfaces(read_text_file(PROC_NET_DEV_PATH)):
+    for name, _ in iter_fields(read_text_file(PROC_NET_DEV_PATH)):
         if name in IGNORED_PUBLIC_IP_INTERFACE_NAMES:
             continue
         mac = read_network_interface_mac(name)
@@ -807,11 +583,8 @@ def collect_network_interface_mac_addresses():
 
 def collect_interface_ipv6_addresses():
     """一次读取所有接口的 IPv6 地址，按接口名分组返回。"""
-    content = read_text_file("/proc/net/if_inet6")
-    if not content:
-        return {}
     addresses = {}
-    for line in content.splitlines():
+    for line in (read_text_file("/proc/net/if_inet6") or "").splitlines():
         parts = line.split()
         if len(parts) < 6:
             continue
@@ -828,34 +601,26 @@ def collect_interface_ipv6_addresses():
     return addresses
 
 
-def read_public_ip_with_interface(interface_name, ip_version):
-    """通过指定接口查询公网 IPv4 或 IPv6，失败时返回 None。"""
+def collect_public_ip(ip_version, interface_name=None):
+    """查询公网地址，指定接口时逐个尝试查询源并校验 IP 版本。"""
     if interface_name in IGNORED_PUBLIC_IP_INTERFACE_NAMES:
         return None
-    curl_flag = "-4" if ip_version == 4 else "-6"
-    for lookup_url in PUBLIC_IP_LOOKUP_URLS.get(ip_version, ()):
-        public_ip = run_command(
-            [
-                "curl",
-                curl_flag,
-                "--interface",
-                interface_name,
-                "-s",
-                "--max-time",
-                str(PUBLIC_IP_LOOKUP_TIMEOUT_SECONDS),
-                lookup_url,
-            ]
-        )
-        if not public_ip:
+    command = ["curl", "-%s" % ip_version]
+    if interface_name:
+        command.extend(["--interface", interface_name, "-s"])
+    command.extend(["--max-time", str(PUBLIC_IP_LOOKUP_TIMEOUT_SECONDS)])
+    family = socket.AF_INET if ip_version == 4 else socket.AF_INET6
+    for url in PUBLIC_IP_LOOKUP_URLS.get(ip_version, ()):
+        address = run_command(command + [url])
+        if not interface_name:
+            return address
+        if not address:
             continue
-        public_ip = public_ip.strip()
         try:
-            socket.inet_pton(
-                socket.AF_INET if ip_version == 4 else socket.AF_INET6, public_ip
-            )
+            socket.inet_pton(family, address.strip())
         except (AttributeError, socket.error):
             continue
-        return public_ip
+        return address.strip()
     return None
 
 
@@ -868,48 +633,23 @@ def collect_network_interfaces():
         interface.update({
             "ipv4Addresses": [],
             "ipv6Addresses": ipv6_addresses.get(name, []),
-            "publicIpv4": read_public_ip_with_interface(name, 4),
-            "publicIpv6": read_public_ip_with_interface(name, 6),
+            "publicIpv4": collect_public_ip(4, name),
+            "publicIpv6": collect_public_ip(6, name),
         })
     return interfaces
 
 
-def collect_public_ipv4():
-    """查询主机公网 IPv4，失败时返回 None。"""
-    lookup_urls = PUBLIC_IP_LOOKUP_URLS.get(4, ())
-    if not lookup_urls:
-        return None
-    return run_command(
-        [
-            "curl",
-            "-4",
-            "--max-time",
-            str(PUBLIC_IP_LOOKUP_TIMEOUT_SECONDS),
-            lookup_urls[0],
-        ]
-    )
-
-
 def collect_system_info():
-    """汇总系统镜像、内存、磁盘、CPU、MAC 地址和公网 IPv4 信息。"""
-    lscpu_fields = read_lscpu_fields()
-    disk_info = collect_disk_info()
-    memory_info = read_memory_info_kb()
-    return {
+    """按后端字段约定汇总 CPU、磁盘、内存、系统版本和网络信息。"""
+    info = collect_cpu_info()
+    info.update(collect_disk_info())
+    info.update(collect_memory_info())
+    info.update({
         "osImageVersion": read_os_image_version(),
-        "totalMemory": read_total_memory_bytes(memory_info),
-        "usedMemory": read_used_memory_bytes(memory_info),
-        "ssdTotalDisk": disk_info.get("ssdTotalDisk"),
-        "hddTotalDisk": disk_info.get("hddTotalDisk"),
-        "ssdCount": disk_info.get("ssdCount"),
-        "hddCount": disk_info.get("hddCount"),
-        "diskDetails": disk_info.get("diskDetails", []),
-        "cpuArchitecture": read_cpu_architecture(lscpu_fields),
-        "cpuThreads": read_cpu_thread_count(lscpu_fields),
-        "cpuCores": read_cpu_core_count(lscpu_fields),
         "macAddresses": collect_network_interface_mac_addresses(),
-        "publicIpv4": collect_public_ipv4(),
-    }
+        "publicIpv4": collect_public_ip(4),
+    })
+    return info
 
 
 def collect_acceptance_info():
@@ -1143,15 +883,23 @@ def send_json_message(sock, payload):
 
 BUSINESS_TOKENS = {"PCDN": "9b3bc1", "ACDN": "731de3"}
 BUSINESS_CONFIG_PATH = "/etc/pcdn/pcdn.conf"
+VLAN_APPLY_PATH = "/usr/local/libexec/batch_vlan_setup_apply"
+IFCFG_DIR = "/etc/sysconfig/network-scripts"
+MAC_COMMAND = "change_business_macs_persistent"
+JOIN_COMMAND = "join_business_accepted_persistent"
+OFFLINE_COMMAND = "offline_business_with_cleanup"
+RESUMABLE_COMMANDS = (MAC_COMMAND, JOIN_COMMAND, OFFLINE_COMMAND)
 INSTALLER_VERSION = "0.7.24"
 INSTALLER_NAME = "installer-%s.tar.gz" % INSTALLER_VERSION
 INSTALLER_DIR = "/root/installer-amd64-%s" % INSTALLER_VERSION
 INSTALLER_URL = "https://pcdn-tx-1327241258.cos.ap-guangzhou.myqcloud.com/" + INSTALLER_NAME
+TRAFFIC_INSTALLER_URL = "https://gitee.com/liyinred/scripts/raw/master/net_traffic_monitor.sh"
+TRAFFIC_UPLOAD_URL = "http://193.112.177.41:8000/api/traffic/upload"
 INSTALLER_NETWORK_WAIT_SECONDS = 300
 NETWORK_PROBE_INTERVAL_SECONDS = 5
 
 # 清理路径固定，不拼接请求参数。
-SWITCH_CLEANUP = r"""
+BUSINESS_CLEANUP = r"""
 set -eu
 cd /root
 for dir in pcdn_index_data storage{1..20}_ssd; do
@@ -1350,35 +1098,157 @@ def generate_business_mac():
     return ":".join("%02x" % octet for octet in octets)
 
 
-def prepare_business_acceptance(read_protected):
-    """采集带出口保护标记的接口与 SSH 端口，预生成验收 MAC。"""
+def update_vlan_config(content, name, mac):
+    """同步项目 VLAN 重放脚本中的配置记录和执行参数，未管理该接口时返回 None。"""
+    lines = content.splitlines(True)
+    records = []
+    commands = []
+    for index, line in enumerate(lines):
+        fields = line.split()
+        if (fields[4:5] == [name] and fields[0] == "#"
+                and fields[1] in ("BATCH_VLAN_CONFIG_V1", "BATCH_VLAN_CONFIG_V2")):
+            records.append(index)
+        if fields[:1] == ["ensure_vlan"] and fields[2:3] == [name]:
+            commands.append(index)
+    if not records and not commands:
+        return None
+    if len(records) != 1 or len(commands) != 1:
+        raise ValueError("VLAN 重放配置不完整或重复")
+    record, command = records[0], commands[0]
+    fields = lines[record].split()
+    args = lines[command].split()
+    if (len(fields) < 6 or not normalize_mac_address(fields[5])
+            or args[1:5] != [fields[2], name, fields[3], fields[5]]):
+        raise ValueError("VLAN 重放配置与启动命令不一致")
+    for index in (record, command):
+        lines[index] = lines[index].replace(fields[5], mac, 1)
+    return "".join(lines)
+
+
+def update_ifcfg(content, name, mac):
+    """更新 network-scripts 的 MACADDR，保留用于匹配物理设备的 HWADDR。"""
+    device = re.findall(r"(?m)^[ \t]*DEVICE[ \t]*=([^\n#]*)", content)
+    if device and [value.strip().strip("'\"") for value in device] != [name]:
+        raise ValueError("ifcfg 的 DEVICE 与目标接口不一致")
+    pattern = r"(?m)^[ \t]*(?:export[ \t]+)?MACADDR[ \t]*=[^\n]*"
+    setting = "MACADDR=" + mac
+    updated, count = re.subn(pattern, setting, content)
+    if count > 1:
+        raise ValueError("ifcfg 存在重复 MACADDR")
+    return updated if count else content.rstrip("\n") + "\n" + setting + "\n"
+
+
+def file_mac_update(path, transform, name, mac):
+    """生成可回滚的文件更新，保留属主及权限，同目录原子替换并回读。"""
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise ValueError("未找到可安全更新的网络配置文件：%s" % path)
+
+    def read():
+        """按字节读取原文件，保留非 UTF-8 注释。"""
+        with open(path, "rb") as source:
+            return source.read()
+
+    original = read()
+    updated = transform(original.decode("latin1"), name, mac)
+    if updated is None:
+        return None
+    updated = updated.encode("latin1")
+    metadata = os.stat(path)
+
+    def write(restore=False):
+        """仅替换预期版本，避免回滚时覆盖外部修改。"""
+        before, after = (updated, original) if restore else (original, updated)
+        current = read()
+        if current == after:
+            return
+        if current != before:
+            raise RuntimeError("网络配置已被其他进程修改")
+        temp = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False)
+        try:
+            with temp:
+                temp.write(after)
+                temp.flush()
+                os.fchown(temp.fileno(), metadata.st_uid, metadata.st_gid)
+                os.fchmod(temp.fileno(), metadata.st_mode & 0o777)
+                os.fsync(temp.fileno())
+            os.rename(temp.name, path)
+        finally:
+            if os.path.exists(temp.name):
+                os.unlink(temp.name)
+        if read() != after:
+            raise RuntimeError("网络配置写入校验失败")
+
+    return write
+
+
+def prepare_mac_update(name, mac):
+    """优先更新 VLAN 重放配置，其余接口使用 ifcfg，返回可回滚的写入函数。"""
+    if not re.match(r"^[a-zA-Z0-9_.-]{1,15}\Z", name) or not normalize_mac_address(mac):
+        raise ValueError("接口名或目标 MAC 无效")
+    if os.path.exists(VLAN_APPLY_PATH):
+        update = file_mac_update(VLAN_APPLY_PATH, update_vlan_config, name, mac)
+        if update:
+            run_command(["systemctl", "is-enabled", "batch_vlan_setup.service"],
+                        error_label="检查 VLAN 开机重放服务")
+            return update
+
+    path = os.path.join(IFCFG_DIR, "ifcfg-" + name)
+    return file_mac_update(path, update_ifcfg, name, mac)
+
+
+def prepare_business_acceptance(read_protected, selected=()):
+    """预检接口持久化配置，返回验收 MAC 和代理支持的接入能力。"""
     interfaces = collect_business_interfaces(read_protected)
     for item in interfaces:
         item["plannedMac"] = generate_business_mac()
+        if item["name"] in selected:
+            prepare_mac_update(item["name"], item["plannedMac"])
     return {"networkInterfaces": interfaces, "sshPort": read_ssh_port(),
-            "supportsCompanyCheck": True}
+            "supportsCompanyCheck": True, "supportsPersistentMac": True,
+            "supportsTrafficMonitor": True}
 
 
 def change_business_mac(name, confirmed, mac, read_protected):
-    """每次改址前重新查询首选默认出口和管理出口，改址后回读校验。"""
+    """先保存启动配置，再在线改址并回读，失败时回滚当前接口。"""
+    update = prepare_mac_update(name, mac)
+    original = read_network_interface_mac(name)
+    if not original:
+        raise RuntimeError("无法读取原网卡 MAC")
     ensure_business_route_safe(name, confirmed, read_protected())
-    run_command(["ip", "link", "set", "dev", name, "address", mac],
-                error_label="在线修改 MAC")
-    if read_network_interface_mac(name) != mac:
-        raise RuntimeError("网卡 MAC 校验失败")
+    command = ["ip", "link", "set", "dev", name, "address"]
+    attempted = False
+    try:
+        update()
+        ensure_business_route_safe(name, confirmed, read_protected())
+        attempted = True
+        run_command(command + [mac], error_label="在线修改 MAC")
+        if read_network_interface_mac(name) != mac:
+            raise RuntimeError("网卡 MAC 校验失败")
+    except Exception as exc:
+        errors = []
+        try:
+            update(True)
+        except Exception as rollback:
+            errors.append(exception_text(rollback))
+        if attempted and read_network_interface_mac(name) != original:
+            try:
+                run_command(command + [original], error_label="恢复网卡 MAC")
+                if read_network_interface_mac(name) != original:
+                    raise RuntimeError("原网卡 MAC 恢复校验失败")
+            except Exception as rollback:
+                errors.append(exception_text(rollback))
+        if errors:
+            raise RuntimeError(u"%s，回滚失败：%s" % (exception_text(exc), u"；".join(errors)))
+        raise
     return mac
 
 
-def change_business_macs(interfaces, read_protected):
-    """独立在线换 MAC，遇错停止并返回已回读确认的接口和新地址。"""
-    names, confirmed = validate_business_interfaces(interfaces, read_protected)
-    used = set(collect_network_interface_mac_addresses())
+def apply_business_macs(names, macs, confirmed, read_protected):
+    """按接口顺序持久化并在线改址，遇错停止，返回已确认的变更及失败原因。"""
+    if len(names) != len(macs):
+        raise ValueError("接口与目标 MAC 数量不符")
     changes = []
-    for name in names:
-        mac = generate_business_mac()
-        while mac in used:
-            mac = generate_business_mac()
-        used.add(mac)
+    for name, mac in zip(names, macs):
         try:
             change_business_mac(name, confirmed, mac, read_protected)
         except Exception as exc:
@@ -1386,6 +1256,19 @@ def change_business_macs(interfaces, read_protected):
                 name, exception_text(exc))}
         changes.append({"name": name, "macAddress": mac})
     return {"macChanges": changes}
+
+
+def change_business_macs(interfaces, read_protected):
+    """独立换址时为每个接口生成与本机现有地址及本批次均不重复的 MAC。"""
+    names, confirmed = validate_business_interfaces(interfaces, read_protected)
+    used = set(collect_network_interface_mac_addresses())
+    macs = []
+    while len(macs) < len(names):
+        mac = generate_business_mac()
+        if mac not in used:
+            used.add(mac)
+            macs.append(mac)
+    return apply_business_macs(names, macs, confirmed, read_protected)
 
 
 def write_business_config(names, macs):
@@ -1469,14 +1352,27 @@ def download_installer(archive):
             os.unlink(path)
 
 
-def join_business(message, read_protected, results, check_websocket):
-    """按验收 MAC 改址，确认网络恢复后优先复用本地安装包接入业务。"""
-    def report(stage):
-        """通过任务结果队列上报当前阶段，由主线程串行发送。"""
-        if results is not None:
-            results.put({"type": "command_progress", "requestId": message.get("requestId"),
-                         "stage": stage})
+def deploy_traffic_monitor():
+    """完整下载流量探针安装脚本后执行，启用普通节点流量上报。"""
+    try:
+        script = run_command(["curl", "-fsSL", "--max-time", "120", TRAFFIC_INSTALLER_URL],
+                             error_label="下载流量探针安装脚本")
+        if not script:
+            raise RuntimeError(u"流量探针安装脚本为空")
+        run_command(["sudo", "bash", "-s", "--", "true", TRAFFIC_UPLOAD_URL],
+                    input_data=(script + u"\n").encode("utf-8"), error_label="安装流量探针")
+    except RuntimeError as exc:
+        raise RuntimeError(u"业务已接入，流量探针部署失败：%s" % exception_text(exc))
 
+
+def cleanup_business(report):
+    """下线和切换共用整机清理流程，清理失败时终止当前业务操作。"""
+    report("cleanup")
+    run_command(["bash", "-c", BUSINESS_CLEANUP], error_label="清理旧业务")
+
+
+def join_business(message, read_protected, report, check_websocket):
+    """按验收 MAC 改址并接入业务，使用设备已有的 curl 部署流量探针后校验 company。"""
     report("validate")
     mode = message.get("mode")
     token = BUSINESS_TOKENS.get(message.get("businessType"))
@@ -1484,28 +1380,24 @@ def join_business(message, read_protected, results, check_websocket):
         raise ValueError("业务模式或类型无效")
     interfaces = message["interfaces"]
     names, confirmed = validate_business_interfaces(interfaces, read_protected)
-    if message.get("command") == "join_business_accepted":
-        macs = [item["plannedMac"] for item in interfaces]
-        if (len(set(macs)) != len(names)
-                or set(macs).intersection(item["macAddress"] for item in interfaces)
-                or not all(re.match(r"^[0-9a-f][26ae](:[0-9a-f]{2}){5}\Z", mac) for mac in macs)):
-            raise ValueError("验收单 MAC 不合法或重复")
-    else:
-        macs = [generate_business_mac() for name in names]
+    macs = [item.get("plannedMac") for item in interfaces]
+    if (not all(isinstance(mac, STRING_TYPES) and
+                re.match(r"^[0-9a-f][26ae](:[0-9a-f]{2}){5}\Z", mac) for mac in macs)
+            or len(set(macs)) != len(names)
+            or set(macs).intersection(item["macAddress"] for item in interfaces)):
+        raise ValueError("验收单 MAC 缺失、不合法或重复")
     if mode == "switch":
-        report("cleanup")
-        run_command(["bash", "-c", SWITCH_CLEANUP], error_label="清理旧业务")
+        for name, mac in zip(names, macs):
+            prepare_mac_update(name, mac)
+        cleanup_business(report)
     report("mac")
-    verified = []
-    for name, mac in zip(names, macs):
-        try:
-            change_business_mac(name, confirmed, mac, read_protected)
-        except Exception as exc:
-            detail = u"%s 改址未确认：%s" % (name, exception_text(exc))
-            if verified:
-                detail += u"。已确认修改：" + u"、".join(verified)
-            raise RuntimeError(detail)
-        verified.append(u"%s (%s)" % (name, mac))
+    result = apply_business_macs(names, macs, confirmed, read_protected)
+    if "error" in result:
+        detail = result["error"]
+        if result["macChanges"]:
+            detail += u"。已确认修改：" + u"、".join(
+                u"%(name)s (%(macAddress)s)" % item for item in result["macChanges"])
+        raise RuntimeError(detail)
     report("config")
     write_business_config(names, macs)
     archive = "/root/" + INSTALLER_NAME
@@ -1519,9 +1411,10 @@ def join_business(message, read_protected, results, check_websocket):
     run_command(["./edgeadm", "join", "--token", token], cwd=INSTALLER_DIR,
                 error_label="edgeadm join", format_error=format_join_error,
                 success_marker=b"install edge node succeed")
+    deploy_traffic_monitor()
     report("verifyCompany")
     verify_business_company()
-    return {"joined": True, "companyVerified": True}
+    return {"joined": True, "trafficMonitorDeployed": True, "companyVerified": True}
 
 
 def exception_text(exc):
@@ -1540,8 +1433,15 @@ def exception_text(exc):
 
 
 def build_command_response(command_message, read_protected, results, check_websocket):
-    """分发设备指令，改址沿用原会话出口保护，接入时检查当前管理连接。"""
+    """分发设备指令并上报进度，下线时先停服再清理旧业务。"""
     request_id = command_message.get("requestId")
+
+    def report(stage):
+        """通过任务结果队列上报当前阶段，由主线程串行发送。"""
+        if results is not None:
+            results.put({"type": "command_progress", "requestId": request_id,
+                         "stage": stage})
+
     command = command_message.get("command")
     response = {
         "type": "command_result",
@@ -1564,13 +1464,20 @@ def build_command_response(command_message, read_protected, results, check_webso
         elif command == "disable_upload_limit":
             response["data"] = execute_upload_limit_command(False)
         elif command == "collect_business_interfaces":
-            response["data"] = {"networkInterfaces": collect_business_interfaces(read_protected)}
+            response["data"] = {"networkInterfaces": collect_business_interfaces(read_protected),
+                                "supportsOfflineCleanup": True}
+        elif command == OFFLINE_COMMAND:
+            run_command(["sudo", "systemctl", "disable", "--now", "traffic"],
+                        error_label="停止并禁用 traffic 服务")
+            cleanup_business(report)
+            response["data"] = {"trafficDisabled": True, "cleanupCompleted": True}
         elif command == "prepare_business_acceptance":
-            response["data"] = prepare_business_acceptance(read_protected)
-        elif command == "change_business_macs":
+            response["data"] = prepare_business_acceptance(
+                read_protected, command_message.get("selectedInterfaces", ()))
+        elif command == MAC_COMMAND:
             response["data"] = change_business_macs(command_message["interfaces"], read_protected)
-        elif command in ("join_business", "join_business_protected", "join_business_accepted"):
-            response["data"] = join_business(command_message, read_protected, results, check_websocket)
+        elif command == JOIN_COMMAND:
+            response["data"] = join_business(command_message, read_protected, report, check_websocket)
         elif command == "bandwidth_test":
             response["data"] = execute_bandwidth_test(
                 command_message.get("serverIp"),
@@ -1598,11 +1505,15 @@ class TerminalSession(object):
         self.fd = None
 
     def start(self):
-        """创建伪终端并启动 SHELL 指定的程序，默认使用 /bin/bash。"""
+        """在终端子进程中进入当前用户主目录，目录不可用时沿用原工作目录。"""
         import pty
 
         pid, fd = pty.fork()
         if pid == 0:
+            try:
+                os.chdir(os.path.expanduser("~"))
+            except OSError as exc:
+                logger.warning("failed to enter user home directory: %s", exc)
             shell = os.environ.get("SHELL") or "/bin/bash"
             os.environ["TERM"] = "xterm-256color"
             os.execvp(shell, [shell])
@@ -1656,22 +1567,25 @@ class TerminalSession(object):
             self.pid = None
 
 
-def parse_terminal_size(value, default_value):
-    """将终端行数或列数解析为正整数，无效时使用默认值。"""
-    try:
-        numeric_value = int(value)
-    except (TypeError, ValueError):
-        return default_value
-    if numeric_value <= 0:
-        return default_value
-    return numeric_value
+def parse_terminal_size(payload):
+    """解析启动和调整尺寸消息，列数、行数分别回退到默认值。"""
+    cols = parse_nonnegative_int(payload.get("cols")) or DEFAULT_TERMINAL_COLUMNS
+    rows = parse_nonnegative_int(payload.get("rows")) or DEFAULT_TERMINAL_ROWS
+    return cols, rows
 
 
-def build_terminal_message(message_type, terminal_id, **kwargs):
-    """根据消息类型、终端标识和附加字段构造上报消息。"""
-    payload = {"type": message_type, "terminalId": terminal_id}
-    payload.update(kwargs)
-    return payload
+def send_terminal_message(sock, message_type, terminal_id, **fields):
+    """为终端事件补充会话标识和消息类型并发送。"""
+    fields.update(type=message_type, terminalId=terminal_id)
+    send_json_message(sock, fields)
+
+
+def close_terminal_session(sock, terminal_sessions, terminal_id):
+    """主动关闭或读到 EOF 时移除会话，仅通知一次关闭事件。"""
+    session = terminal_sessions.pop(terminal_id, None)
+    if session is not None:
+        session.close()
+        send_terminal_message(sock, "terminal_closed", terminal_id)
 
 
 def handle_terminal_message(sock, payload, terminal_sessions):
@@ -1680,43 +1594,24 @@ def handle_terminal_message(sock, payload, terminal_sessions):
     terminal_id = payload.get("terminalId")
     if not isinstance(terminal_id, TEXT_TYPE) or not terminal_id:
         return
+    session = terminal_sessions.get(terminal_id)
     if message_type == "terminal_start":
-        if terminal_id in terminal_sessions:
+        if session is not None:
             return
-        session = TerminalSession(
-            terminal_id,
-            parse_terminal_size(payload.get("cols"), DEFAULT_TERMINAL_COLUMNS),
-            parse_terminal_size(payload.get("rows"), DEFAULT_TERMINAL_ROWS),
-        )
+        session = TerminalSession(terminal_id, *parse_terminal_size(payload))
         try:
             session.start()
             terminal_sessions[terminal_id] = session
         except Exception as exc:
-            send_json_message(
-                sock,
-                build_terminal_message(
-                    "terminal_error", terminal_id, error=exception_text(exc)
-                ),
-            )
+            send_terminal_message(sock, "terminal_error", terminal_id, error=exception_text(exc))
+    elif session is None:
+        return
     elif message_type == "terminal_input":
-        session = terminal_sessions.get(terminal_id)
-        if session is not None:
-            session.write(payload.get("data") or "")
+        session.write(payload.get("data") or "")
     elif message_type == "terminal_resize":
-        session = terminal_sessions.get(terminal_id)
-        if session is not None:
-            session.resize(
-                parse_terminal_size(payload.get("cols"), DEFAULT_TERMINAL_COLUMNS),
-                parse_terminal_size(payload.get("rows"), DEFAULT_TERMINAL_ROWS),
-            )
+        session.resize(*parse_terminal_size(payload))
     elif message_type == "terminal_close":
-        session = terminal_sessions.pop(terminal_id, None)
-        if session is not None:
-            session.close()
-            send_json_message(
-                sock,
-                build_terminal_message("terminal_closed", terminal_id),
-            )
+        close_terminal_session(sock, terminal_sessions, terminal_id)
 
 
 def flush_terminal_outputs(sock, terminal_sessions, fd_to_session, readable_fds):
@@ -1732,19 +1627,9 @@ def flush_terminal_outputs(sock, terminal_sessions, fd_to_session, readable_fds)
                 raise
             output = ""
         if output:
-            send_json_message(
-                sock,
-                build_terminal_message(
-                    "terminal_output", session.terminal_id, data=output
-                ),
-            )
-            continue
-        terminal_sessions.pop(session.terminal_id, None)
-        session.close()
-        send_json_message(
-            sock,
-            build_terminal_message("terminal_closed", session.terminal_id),
-        )
+            send_terminal_message(sock, "terminal_output", session.terminal_id, data=output)
+        else:
+            close_terminal_session(sock, terminal_sessions, session.terminal_id)
 
 
 class BusinessReport(object):
@@ -1798,8 +1683,7 @@ class CommandWorker(object):
 
     def submit(self, payload, results, active, read_protected):
         """按后端协商结果分配业务缓存，返回是否需要当前会话跟踪普通命令。"""
-        if payload.get("resumable") is True and payload.get("command") in (
-                "change_business_macs", "join_business_accepted"):
+        if payload.get("resumable") is True and payload.get("command") in RESUMABLE_COMMANDS:
             request_id = payload["requestId"]
             if request_id not in self.reports:
                 report = BusinessReport(request_id)

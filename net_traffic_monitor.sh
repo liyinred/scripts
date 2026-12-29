@@ -76,6 +76,7 @@ echo ""
 
 # ---------- 1. 安装依赖 ----------
 echo "==> [1/8] Checking and installing dependencies..."
+command -v ip     >/dev/null 2>&1 || sudo yum install -y --nogpgcheck iproute
 command -v curl   >/dev/null 2>&1 || sudo yum install -y --nogpgcheck curl
 command -v screen >/dev/null 2>&1 || sudo yum install -y --nogpgcheck screen
 command -v chronyc >/dev/null 2>&1 || sudo yum install -y --nogpgcheck chrony

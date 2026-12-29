@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # Author: wenhao
 """
-设备 WebSocket 代理（兼容 Python 2.7 与 CentOS 7）。
+设备 WebSocket 代理通信（Python 2.7 / CentOS 7 兼容）。
 
 功能模块
 1. 设备连接：生成设备标识、绑定供应商、维护心跳并执行指令，重连后补报业务进度和结果。

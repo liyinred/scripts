@@ -581,26 +581,6 @@ def collect_network_interface_mac_addresses():
     return addresses
 
 
-def collect_interface_ipv6_addresses():
-    """一次读取所有接口的 IPv6 地址，按接口名分组返回。"""
-    addresses = {}
-    for line in (read_text_file("/proc/net/if_inet6") or "").splitlines():
-        parts = line.split()
-        if len(parts) < 6:
-            continue
-        raw_address = parts[0]
-        if len(raw_address) != 32:
-            continue
-        interface_addresses = addresses.setdefault(parts[-1], [])
-        chunks = [raw_address[index : index + 4] for index in range(0, 32, 4)]
-        try:
-            packed_address = socket.inet_pton(socket.AF_INET6, ":".join(chunks))
-            interface_addresses.append(socket.inet_ntop(socket.AF_INET6, packed_address))
-        except (AttributeError, socket.error):
-            interface_addresses.append(":".join(chunks))
-    return addresses
-
-
 def collect_public_ip(ip_version, interface_name=None):
     """查询公网地址，指定接口时逐个尝试查询源并校验 IP 版本。"""
     if interface_name in IGNORED_PUBLIC_IP_INTERFACE_NAMES:
@@ -624,21 +604,6 @@ def collect_public_ip(ip_version, interface_name=None):
     return None
 
 
-def collect_network_interfaces():
-    """采集有效接口的名称、MAC、本地 IPv6 和公网 IPv4/IPv6，本地 IPv4 列表留空。"""
-    interfaces = collect_base_network_interfaces()
-    ipv6_addresses = collect_interface_ipv6_addresses()
-    for interface in interfaces:
-        name = interface["name"]
-        interface.update({
-            "ipv4Addresses": [],
-            "ipv6Addresses": ipv6_addresses.get(name, []),
-            "publicIpv4": collect_public_ip(4, name),
-            "publicIpv6": collect_public_ip(6, name),
-        })
-    return interfaces
-
-
 def collect_system_info():
     """按后端字段约定汇总 CPU、磁盘、内存、系统版本和网络信息。"""
     info = collect_cpu_info()
@@ -650,14 +615,6 @@ def collect_system_info():
         "publicIpv4": collect_public_ip(4),
     })
     return info
-
-
-def collect_acceptance_info():
-    """返回设备验收单所需的网络接口明细和 SSH 端口。"""
-    return {
-        "networkInterfaces": collect_network_interfaces(),
-        "sshPort": read_ssh_port(),
-    }
 
 
 def build_websocket_url(server_url, device_id, machine_id):
@@ -1196,14 +1153,24 @@ def prepare_mac_update(name, mac):
     return file_mac_update(path, update_ifcfg, name, mac)
 
 
+def collect_mounted_disk_types():
+    """按实际挂载路径中的 SSD 和 HDD 标识识别磁盘类型，忽略大小写。"""
+    targets = run_command(["findmnt", "-rn", "-o", "TARGET"]) or ""
+    kinds = set()
+    for target in targets.lower().splitlines():
+        kinds.update(re.findall(r"(?:^|[/_.-])(ssd|hdd)(?=\d|[/_.-]|$)", target))
+    return sorted(kinds)
+
+
 def prepare_business_acceptance(read_protected, selected=()):
-    """预检接口持久化配置，返回验收 MAC 和代理支持的接入能力。"""
+    """预检接口持久化配置，返回验收 MAC、挂载盘类型和代理接入能力。"""
     interfaces = collect_business_interfaces(read_protected)
     for item in interfaces:
         item["plannedMac"] = generate_business_mac()
         if item["name"] in selected:
             prepare_mac_update(item["name"], item["plannedMac"])
     return {"networkInterfaces": interfaces, "sshPort": read_ssh_port(),
+            "mountedDiskTypes": collect_mounted_disk_types(),
             "supportsCompanyCheck": True, "supportsPersistentMac": True,
             "supportsTrafficMonitor": True}
 
@@ -1452,8 +1419,6 @@ def build_command_response(command_message, read_protected, results, check_webso
     try:
         if command == "collect_system_info":
             response["data"] = collect_system_info()
-        elif command == "collect_acceptance_info":
-            response["data"] = collect_acceptance_info()
         elif command == "enable_upload_limit":
             response["data"] = execute_upload_limit_command(
                 True,
